@@ -17,9 +17,11 @@ export function Header() {
   const { cartCount, cartBouncing, openMiniCart } = useQuickCommerce();
   const { status, user, logout } = useSession();
   const [query, setQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
   const [unread, setUnread] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const authenticated = status === "authenticated";
   const shownUnread = authenticated ? unread : 0;
@@ -56,52 +58,67 @@ export function Header() {
 
   function onSubmit(event: React.FormEvent) {
     event.preventDefault();
+    setSearchFocused(false);
+    searchInputRef.current?.blur();
     const term = query.trim();
     router.push(term ? `/catalogue?search=${encodeURIComponent(term)}` : "/catalogue");
   }
 
   return (
-    <header className="sticky top-0 z-40 border-b border-line bg-surface/95 backdrop-blur">
-      <div className="container-page flex h-16 items-center gap-3">
-        <Link href="/" className="flex shrink-0 items-center gap-2" aria-label={t("homeAria")}>
-          <span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-500 text-lg font-black text-white">
-            B
-          </span>
-          <span className="hidden text-xl font-extrabold tracking-tight text-brand-600 sm:block">Bazar</span>
-        </Link>
+    <>
+      <header className="sticky top-0 z-40 border-b border-line bg-surface/95 backdrop-blur">
+        <div className="container-page relative flex h-16 items-center gap-3">
+          <Link href="/" className="flex shrink-0 items-center gap-2" aria-label={t("homeAria")}>
+            <span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-500 text-lg font-black text-white">
+              B
+            </span>
+            <span className="hidden text-xl font-extrabold tracking-tight text-brand-600 sm:block">Bazar</span>
+          </Link>
 
-        <button
-          type="button"
-          onClick={openSelector}
-          aria-label={`${t("shoppingAreaAria")}: ${area?.name ?? t("selectArea")}`}
-          className="flex max-w-44 shrink-0 items-center gap-1.5 rounded-full border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-bold text-brand-700 hover:border-brand-400 hover:bg-brand-100 sm:text-sm"
-        >
-          <span aria-hidden>📍</span>
-          <span className="truncate">{area?.name ?? t("selectArea")}</span>
-          <span aria-hidden className="text-[10px]">▾</span>
-        </button>
+          <button
+            type="button"
+            onClick={openSelector}
+            aria-label={`${t("shoppingAreaAria")}: ${area?.name ?? t("selectArea")}`}
+            className="flex max-w-44 shrink-0 items-center gap-1.5 rounded-full border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-bold text-brand-700 hover:border-brand-400 hover:bg-brand-100 sm:text-sm"
+          >
+            <span aria-hidden>📍</span>
+            <span className="truncate">{area?.name ?? t("selectArea")}</span>
+            <span aria-hidden className="text-[10px]">▾</span>
+          </button>
 
-        <form onSubmit={onSubmit} role="search" className="flex min-w-0 flex-1 items-center">
-          <label htmlFor="site-search" className="sr-only">
-            {t("searchProductsLabel")}
-          </label>
-          <div className="flex w-full items-center rounded-full border border-line bg-surface-muted focus-within:border-brand-400">
-            <input
-              id="site-search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={t("searchPlaceholder")}
-              className="h-10 w-full rounded-full bg-transparent px-4 text-sm outline-none placeholder:text-ink-faint"
-            />
-            <button
-              type="submit"
-              className="m-1 grid h-8 w-8 shrink-0 place-items-center rounded-full bg-brand-500 text-white hover:bg-brand-600"
-              aria-label={t("search")}
-            >
-              <SearchIcon />
-            </button>
-          </div>
-        </form>
+          <form
+            onSubmit={onSubmit}
+            role="search"
+            className={`flex min-w-0 flex-1 items-center ${
+              searchFocused
+                ? "max-md:absolute max-md:inset-x-0 max-md:top-0 max-md:z-50 max-md:h-16 max-md:bg-surface max-md:px-4"
+                : ""
+            }`}
+          >
+            <label htmlFor="site-search" className="sr-only">
+              {t("searchProductsLabel")}
+            </label>
+            <div className="flex w-full items-center rounded-full border border-line bg-surface-muted focus-within:border-brand-400">
+              <input
+                ref={searchInputRef}
+                id="site-search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
+                placeholder={t("searchPlaceholder")}
+                className="h-10 w-full rounded-full bg-transparent px-4 text-sm outline-none placeholder:text-ink-faint"
+              />
+              <button
+                type="submit"
+                onMouseDown={(event) => event.preventDefault()}
+                className="m-1 grid h-8 w-8 shrink-0 place-items-center rounded-full bg-brand-500 text-white hover:bg-brand-600"
+                aria-label={t("search")}
+              >
+                <SearchIcon />
+              </button>
+            </div>
+          </form>
 
         <nav className="flex items-center gap-1">
           <Link
@@ -233,6 +250,14 @@ export function Header() {
         </nav>
       </div>
     </header>
+    {searchFocused && (
+      <div
+        onClick={() => setSearchFocused(false)}
+        aria-hidden="true"
+        className="fixed inset-x-0 bottom-0 top-16 z-30 bg-black/45 backdrop-blur-xs md:hidden"
+      />
+    )}
+    </>
   );
 }
 

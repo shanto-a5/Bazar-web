@@ -65,18 +65,6 @@ function writeGuestCart(lines: GuestCartLine[]): void {
   }
 }
 
-function resolveUnitWeightLabel(product: Product, fallback: string): string {
-  if (product.variants && product.variants.length > 0) {
-    const first = product.variants[0];
-    const attrs = Object.values(first.attributes ?? {}).filter(Boolean);
-    if (attrs.length > 0) return attrs.join(" · ");
-    if (first.sku) return first.sku;
-  }
-  const match = product.name.match(/(\d+(?:\.\d+)?\s*(?:kg|g|gm|ml|l|ltr|pc|pcs|কেজি|গ্রাম|লিটার|পিস))/i);
-  if (match) return match[1];
-  return fallback;
-}
-
 function buildOrderAddress(params: {
   cached?: AddressDto | null;
   areaName?: string;
@@ -613,36 +601,37 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
                 {quickViewProduct.name}
               </h2>
 
-              {/* Priority 3: Unit / Weight (e.g., per-kg price) */}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 px-3 py-1 text-xs font-bold text-brand-700">
-                  ⚖️ {t("unitWeightLabel")}: {resolveUnitWeightLabel(quickViewProduct, t("defaultUnitWeight"))}
-                </span>
-                <span className="text-xs font-semibold text-ink-muted">
-                  {formatMoney(effectivePrice(quickViewProduct))} ({t("perUnitPrice")})
-                </span>
-              </div>
+              {/* Priority 3: Dynamic Product Description */}
+              {quickViewProduct.description?.trim() && (
+                <div className="mt-1 max-h-24 overflow-y-auto rounded-2xl border border-line bg-surface-muted px-3.5 py-2.5 text-xs leading-relaxed text-ink-muted">
+                  <p className="whitespace-pre-line">{quickViewProduct.description.trim()}</p>
+                </div>
+              )}
 
               {orderError && <p className="text-xs font-semibold text-danger">{orderError}</p>}
             </div>
 
             {/* Bottom-Right Action Buttons */}
-            <div className="flex items-center justify-end gap-2.5 border-t border-line bg-surface-muted px-4 py-3.5">
+            <div className="flex items-center justify-end gap-2.5 border-t border-line bg-surface px-4 py-3.5">
               <button
                 type="button"
                 disabled={placingOrder}
                 onClick={() => void addProductToCart(quickViewProduct)}
-                className="flex-1 rounded-2xl border border-emerald-700 bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50 sm:flex-none sm:px-6"
+                className={`flex-1 rounded-full border px-5 py-3 text-sm font-bold transition disabled:opacity-50 sm:flex-none sm:px-6 ${
+                  justAddedId === quickViewProduct.id
+                    ? "border-brand-500 bg-brand-50 text-brand-700"
+                    : "border-line bg-surface-muted text-ink hover:border-ink/30 hover:bg-line/50"
+                }`}
               >
-                {justAddedId === quickViewProduct.id ? t("addedToCart") : `🛒 ${t("addToCart")}`}
+                {justAddedId === quickViewProduct.id ? `✓ ${t("addedToCart")}` : t("addToCart")}
               </button>
               <button
                 type="button"
                 disabled={placingOrder}
                 onClick={() => buyNowProduct(quickViewProduct)}
-                className="rounded-2xl bg-brand-500 px-5 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-50 sm:px-6"
+                className="flex-1 rounded-full bg-ink px-6 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-ink/90 disabled:opacity-50 sm:flex-none"
               >
-                ⚡ {t("buyNow")}
+                {t("buyNow")}
               </button>
             </div>
           </div>
