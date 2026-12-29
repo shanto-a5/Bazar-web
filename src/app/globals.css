@@ -56,6 +56,34 @@
   }
 }
 
+/* Mobile header, menu and floating cart respect iPhone safe-area insets. */
+.mobile-header-inner {
+  padding-top: 0.5rem;
+  padding-left: 1rem;
+  padding-right: 1rem;
+  padding-top: calc(0.5rem + env(safe-area-inset-top, 0px));
+  padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  padding-right: max(1rem, env(safe-area-inset-right, 0px));
+}
+
+.mobile-menu-panel {
+  right: 0.75rem;
+  right: max(0.75rem, env(safe-area-inset-right, 0px));
+}
+
+.mobile-cart-fab {
+  right: 1rem;
+  bottom: 1rem;
+  right: max(1rem, env(safe-area-inset-right, 0px));
+  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 767px) {
+  body.has-mobile-cart main {
+    padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
 /* iOS Safari auto-zooms focused controls below 16px. Keep every mobile form
 control at a readable size; viewport scaling is also disabled in layout.tsx. */
 @media (max-width: 767px) {
@@ -69,6 +97,7 @@ control at a readable size; viewport scaling is also disabled in layout.tsx. */
 @media (max-width: 767px) {
   body.order-confirmation-mode header,
   body.order-confirmation-mode footer,
+  body.order-confirmation-mode .mobile-cart-fab,
   body.order-confirmation-mode .account-nav-shell {
     display: none !important;
   }

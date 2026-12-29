@@ -154,7 +154,7 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
   const [miniCartOpen, setMiniCartOpen] = useState(false);
 
   const [remoteLines, setRemoteLines] = useState<PricedCartLine[]>([]);
-  const [guestLines, setGuestLines] = useState<GuestCartLine[]>(() => readGuestCart());
+  const [guestLines, setGuestLines] = useState<GuestCartLine[]>([]);
   const [cartBouncing, setCartBouncing] = useState(false);
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
 
@@ -220,6 +220,18 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
       active = false;
     };
   }, [api, authenticated]);
+
+  // Hydrate the guest cart after mount so the first client render matches SSR.
+  useEffect(() => {
+    let active = true;
+    const saved = readGuestCart();
+    void Promise.resolve().then(() => {
+      if (active) setGuestLines(saved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // STEP 3.2: Browser History Back-Button Hijacking (`window.history.pushState` + `popstate`)
   const pushModalHistory = useCallback(() => {

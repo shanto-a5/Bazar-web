@@ -1,9 +1,12 @@
 /** Public runtime configuration. Only `NEXT_PUBLIC_*` values are available in the browser. */
 
-const rawApiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
+// NEXT_PUBLIC_API_BASE_URL is the API origin (e.g. http://localhost:8000 or
+// https://bazar-dukan-backend.onrender.com). Endpoint paths already include the
+// /api/v1 prefix, so a stray trailing slash or /api/v1 suffix is stripped here.
+const rawApiBase = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "").trim();
 
 /** Base URL of the Bazar API, without a trailing slash. Empty means "not configured". */
-export const apiBaseUrl = rawApiBase.replace(/\/+$/, "");
+export const apiBaseUrl = rawApiBase.replace(/\/+$/, "").replace(/\/api\/v1$/i, "");
 
 /** Public origin of this website, without a trailing slash. */
 export const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "http://localhost:3000").replace(/\/+$/, "");

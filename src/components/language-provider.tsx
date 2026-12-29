@@ -19,6 +19,7 @@ export const TRANSLATIONS = {
     wishlist: "পছন্দের তালিকা",
     notifications: "নোটিফিকেশন",
     cart: "ঝুড়ি",
+    menu: "মেনু",
     settings: "সেটিংস",
     account: "অ্যাকাউন্ট",
     myAccount: "আমার অ্যাকাউন্ট",
@@ -105,6 +106,7 @@ export const TRANSLATIONS = {
     wishlist: "Wishlist",
     notifications: "Notifications",
     cart: "Cart",
+    menu: "Menu",
     settings: "Settings",
     account: "Account",
     myAccount: "My account",
@@ -199,16 +201,29 @@ const LanguageContext = createContext<LanguageContextValue>({
 });
 
 export function LanguageProvider({ children }: { children: ReactNode }) {
-  const [language, setLanguageState] = useState<LanguageCode>(() => {
-    if (typeof window === "undefined") return "bn";
+  // Always start on Bangla so the server render and the first client render
+  // match. A saved preference is applied in the effect below, after hydration.
+  const [language, setLanguageState] = useState<LanguageCode>("bn");
+
+  useEffect(() => {
+    let active = true;
+    let stored: string | null = null;
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved === "bn" || saved === "en") return saved;
+      stored = window.localStorage.getItem(STORAGE_KEY);
     } catch {
-      /* ignore storage errors */
+      stored = null;
     }
-    return "bn";
-  });
+    const saved: LanguageCode | null = stored === "bn" || stored === "en" ? stored : null;
+    if (saved) {
+      // Defer past hydration so SSR and the first client render both stay "bn".
+      void Promise.resolve().then(() => {
+        if (active) setLanguageState(saved);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof document !== "undefined") {

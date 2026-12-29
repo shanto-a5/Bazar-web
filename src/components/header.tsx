@@ -17,11 +17,12 @@ export function Header() {
   const { cartCount, cartBouncing, openMiniCart } = useQuickCommerce();
   const { status, user, logout } = useSession();
   const [query, setQuery] = useState("");
-  const [searchFocused, setSearchFocused] = useState(false);
   const [unread, setUnread] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const mobileMenuPanelRef = useRef<HTMLDivElement>(null);
 
   const authenticated = status === "authenticated";
   const shownUnread = authenticated ? unread : 0;
@@ -49,17 +50,49 @@ export function Header() {
   }, []);
 
   useEffect(() => {
-    function onClick(event: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuOpen(false);
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Node;
+      if (menuRef.current && !menuRef.current.contains(target)) setMenuOpen(false);
+      const insideMobileMenu =
+        mobileMenuButtonRef.current?.contains(target) || mobileMenuPanelRef.current?.contains(target);
+      if (!insideMobileMenu) setMobileMenuOpen(false);
     }
-    document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, []);
 
-  function onSubmit(event: React.FormEvent) {
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const panel = mobileMenuPanelRef.current;
+    const items = Array.from(panel?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+    items[0]?.focus();
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setMobileMenuOpen(false);
+        mobileMenuButtonRef.current?.focus();
+        return;
+      }
+      if ((event.key === "ArrowDown" || event.key === "ArrowUp") && items.length > 0) {
+        event.preventDefault();
+        const current = items.indexOf(document.activeElement as HTMLElement);
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        const next = current < 0 ? 0 : (current + step + items.length) % items.length;
+        items[next]?.focus();
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
+
+  // Give the last row of page content room to scroll clear of the floating cart button.
+  useEffect(() => {
+    document.body.classList.toggle("has-mobile-cart", cartCount > 0);
+    return () => document.body.classList.remove("has-mobile-cart");
+  }, [cartCount]);
+
+  function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSearchFocused(false);
-    searchInputRef.current?.blur();
+    event.currentTarget.querySelector("input")?.blur();
     const term = query.trim();
     router.push(term ? `/catalogue?search=${encodeURIComponent(term)}` : "/catalogue");
   }
@@ -67,7 +100,145 @@ export function Header() {
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-line bg-surface/95 backdrop-blur">
-        <div className="container-page relative flex h-16 items-center gap-3">
+        {/* Mobile header: compact two-row layout (logo/location/menu + full-width search) */}
+        <div className="mobile-header-inner md:hidden">
+          <div className="flex items-center justify-between gap-2 pb-1.5">
+            <Link href="/" className="flex shrink-0 items-center gap-1.5" aria-label={t("homeAria")}>
+              <span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-500 text-lg font-black text-white">
+                B
+              </span>
+              <span className="text-lg font-extrabold tracking-tight text-brand-600">Bazar</span>
+            </Link>
+
+            <button
+              type="button"
+              onClick={openSelector}
+              aria-label={`${t("shoppingAreaAria")}: ${area?.name ?? t("selectArea")}`}
+              className="flex h-11 min-w-0 max-w-96 flex-1 items-center justify-center gap-1.5 rounded-full border border-brand-200 bg-brand-50 px-3 text-sm font-bold text-brand-700 hover:border-brand-400 hover:bg-brand-100"
+            >
+              <span aria-hidden className="shrink-0">
+                📍
+              </span>
+              <span className="truncate">{area?.name ?? t("selectArea")}</span>
+              <span aria-hidden className="shrink-0 text-[10px]">
+                ▾
+              </span>
+            </button>
+
+            <button
+              ref={mobileMenuButtonRef}
+              type="button"
+              onClick={() => setMobileMenuOpen((open) => !open)}
+              className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink-muted transition-colors hover:bg-surface-muted hover:text-brand-600 active:bg-surface-muted"
+              aria-label={t("menu")}
+              aria-haspopup="menu"
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-menu"
+            >
+              {mobileMenuOpen ? <CloseIcon /> : <MenuIcon />}
+            </button>
+          </div>
+
+          <form onSubmit={onSubmit} role="search" className="pb-2.5">
+            <label htmlFor="mobile-site-search" className="sr-only">
+              {t("searchProductsLabel")}
+            </label>
+            <div className="flex h-12 w-full items-center rounded-full border border-line bg-surface-muted pl-4 pr-0.5 transition-colors focus-within:border-brand-400 focus-within:bg-surface">
+              <input
+                id="mobile-site-search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={t("searchPlaceholder")}
+                enterKeyHint="search"
+                autoComplete="off"
+                className="h-full min-w-0 flex-1 bg-transparent pr-2 text-base text-ink outline-none placeholder:text-ink-faint"
+              />
+              <button
+                type="submit"
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-brand-500 text-white transition-colors hover:bg-brand-600 active:bg-brand-700"
+                aria-label={t("search")}
+              >
+                <SearchIcon size={18} />
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {mobileMenuOpen && (
+          <div
+            ref={mobileMenuPanelRef}
+            id="mobile-menu"
+            role="menu"
+            aria-label={t("menu")}
+            className="mobile-menu-panel absolute top-full z-50 mt-2 w-60 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl border border-line bg-surface p-1.5 shadow-xl md:hidden"
+          >
+            {authenticated && (
+              <Link
+                href="/account"
+                role="menuitem"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex min-h-12 items-center gap-3 rounded-xl px-3 py-2 text-sm font-bold text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:ring-2 focus-visible:ring-brand-400"
+              >
+                <span
+                  aria-hidden
+                  className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-brand-500 text-xs font-bold text-white"
+                >
+                  {(user?.name || "U").charAt(0).toUpperCase()}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{user?.name ?? t("account")}</span>
+              </Link>
+            )}
+            <Link
+              href="/settings"
+              role="menuitem"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex min-h-12 items-center gap-3 rounded-xl px-3 py-2 text-sm font-bold text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:bg-surface-muted focus-visible:ring-2 focus-visible:ring-brand-400"
+            >
+              <span
+                aria-hidden
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-surface-muted text-ink-muted"
+              >
+                <SettingsIcon />
+              </span>
+              {t("settings")}
+            </Link>
+            <div className="my-1.5 border-t border-line" />
+            {authenticated ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void logout();
+                }}
+                className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm font-bold text-danger outline-none transition-colors hover:bg-danger-soft focus-visible:bg-danger-soft focus-visible:ring-2 focus-visible:ring-danger"
+              >
+                <span aria-hidden className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-danger-soft">
+                  <SignOutIcon />
+                </span>
+                {t("signOut")}
+              </button>
+            ) : (
+              <Link
+                href="/login"
+                role="menuitem"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex min-h-12 items-center gap-3 rounded-xl px-3 py-2 text-sm font-bold text-brand-700 outline-none transition-colors hover:bg-brand-50 focus-visible:bg-brand-50 focus-visible:ring-2 focus-visible:ring-brand-400"
+              >
+                <span
+                  aria-hidden
+                  className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-brand-50 text-brand-600"
+                >
+                  <SignInIcon />
+                </span>
+                {t("signIn")}
+              </Link>
+            )}
+          </div>
+        )}
+
+        {/* Desktop header */}
+        <div className="container-page relative hidden h-16 items-center gap-3 md:flex">
           <Link href="/" className="flex shrink-0 items-center gap-2" aria-label={t("homeAria")}>
             <span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-500 text-lg font-black text-white">
               B
@@ -83,29 +254,20 @@ export function Header() {
           >
             <span aria-hidden>📍</span>
             <span className="truncate">{area?.name ?? t("selectArea")}</span>
-            <span aria-hidden className="text-[10px]">▾</span>
+            <span aria-hidden className="text-[10px]">
+              ▾
+            </span>
           </button>
 
-          <form
-            onSubmit={onSubmit}
-            role="search"
-            className={`flex min-w-0 flex-1 items-center ${
-              searchFocused
-                ? "max-md:absolute max-md:inset-x-0 max-md:top-0 max-md:z-50 max-md:h-16 max-md:bg-surface max-md:px-4"
-                : ""
-            }`}
-          >
+          <form onSubmit={onSubmit} role="search" className="flex min-w-0 flex-1 items-center">
             <label htmlFor="site-search" className="sr-only">
               {t("searchProductsLabel")}
             </label>
             <div className="flex w-full items-center rounded-full border border-line bg-surface-muted focus-within:border-brand-400">
               <input
-                ref={searchInputRef}
                 id="site-search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                onFocus={() => setSearchFocused(true)}
-                onBlur={() => setSearchFocused(false)}
                 placeholder={t("searchPlaceholder")}
                 className="h-10 w-full rounded-full bg-transparent px-4 text-sm outline-none placeholder:text-ink-faint"
               />
@@ -120,158 +282,216 @@ export function Header() {
             </div>
           </form>
 
-        <nav className="flex items-center gap-1">
-          <Link
-            href="/settings"
-            className="grid h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600"
-            aria-label={t("settings")}
-          >
-            <SettingsIcon />
-          </Link>
-          <Link
-            href="/account/wishlist"
-            className="hidden h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600 sm:grid"
-            aria-label={t("wishlist")}
-          >
-            <HeartIcon />
-          </Link>
-          <Link
-            href="/account/notifications"
-            className="relative hidden h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600 sm:grid"
-            aria-label={t("notifications")}
-          >
-            <BellIcon />
-            {shownUnread > 0 && (
-              <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand-500 px-1 text-[10px] font-bold text-white">
-                {shownUnread > 9 ? "9+" : shownUnread}
-              </span>
-            )}
-          </Link>
-
-          {/* STEP 4.1: Animated Cart header icon opening Mini-Cart instead of navigating to /cart */}
-          <button
-            type="button"
-            onClick={openMiniCart}
-            className={`relative grid h-10 w-10 place-items-center rounded-full text-ink-muted transition-transform duration-200 hover:bg-surface-muted hover:text-brand-600 ${
-              cartBouncing ? "scale-125 bg-brand-50 text-brand-600" : "scale-100"
-            }`}
-            aria-label={t("cart")}
-          >
-            <CartIcon />
-            {cartCount > 0 && (
-              <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand-500 px-1 text-[10px] font-bold text-white">
-                {cartCount > 9 ? "9+" : cartCount}
-              </span>
-            )}
-          </button>
-
-          {authenticated ? (
-            <div className="relative" ref={menuRef}>
-              <button
-                type="button"
-                onClick={() => setMenuOpen((open) => !open)}
-                className="flex items-center gap-2 rounded-full border border-line px-2 py-1.5 text-sm font-medium hover:border-brand-400"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-              >
-                <span className="grid h-6 w-6 place-items-center rounded-full bg-brand-500 text-xs font-bold text-white">
-                  {(user?.name || "U").charAt(0).toUpperCase()}
+          <nav className="flex items-center gap-1">
+            <Link
+              href="/settings"
+              className="grid h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600"
+              aria-label={t("settings")}
+            >
+              <SettingsIcon />
+            </Link>
+            <Link
+              href="/account/wishlist"
+              className="hidden h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600 sm:grid"
+              aria-label={t("wishlist")}
+            >
+              <HeartIcon />
+            </Link>
+            <Link
+              href="/account/notifications"
+              className="relative hidden h-10 w-10 place-items-center rounded-full text-ink-muted hover:bg-surface-muted hover:text-brand-600 sm:grid"
+              aria-label={t("notifications")}
+            >
+              <BellIcon />
+              {shownUnread > 0 && (
+                <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand-500 px-1 text-[10px] font-bold text-white">
+                  {shownUnread > 9 ? "9+" : shownUnread}
                 </span>
-                <span className="hidden max-w-24 truncate md:block">{user?.name ?? t("account")}</span>
-              </button>
-              {menuOpen && (
-                <div className="absolute right-0 mt-2 w-52 overflow-hidden rounded-xl border border-line bg-surface py-1 shadow-lg">
-                  <Link
-                    href="/account"
-                    onClick={() => setMenuOpen(false)}
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                  >
-                    {t("myAccount")}
-                  </Link>
-                  <Link
-                    href="/account/orders"
-                    onClick={() => setMenuOpen(false)}
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                  >
-                    {t("myOrders")}
-                  </Link>
-                  <Link
-                    href="/account/wishlist"
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    {t("wishlist")}
-                  </Link>
-                  <Link
-                    href="/account/notifications"
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    {t("notifications")}
-                    {shownUnread > 0 && (
-                      <Badge tone="brand" className="ml-2">
-                        {shownUnread}
-                      </Badge>
-                    )}
-                  </Link>
-                  <Link
-                    href="/account/addresses"
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    {t("addresses")}
-                  </Link>
-                  <Link
-                    href="/settings"
-                    className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
-                    onClick={() => setMenuOpen(false)}
-                  >
-                    {t("settings")}
-                  </Link>
-                  <hr className="my-1 border-line" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      void logout();
-                    }}
-                    className="block w-full px-4 py-2 text-left text-sm font-medium text-danger hover:bg-danger-soft"
-                  >
-                    {t("signOut")}
-                  </button>
-                </div>
               )}
-            </div>
-          ) : (
-            <Button size="sm" className="ml-1" onClick={() => router.push("/login")}>
-              {t("signIn")}
-            </Button>
-          )}
-        </nav>
-      </div>
-    </header>
-    {searchFocused && (
-      <div
-        onClick={() => setSearchFocused(false)}
-        aria-hidden="true"
-        className="fixed inset-x-0 bottom-0 top-16 z-30 bg-black/45 backdrop-blur-xs md:hidden"
-      />
-    )}
+            </Link>
+
+            {/* STEP 4.1: Animated Cart header icon opening Mini-Cart instead of navigating to /cart */}
+            <button
+              type="button"
+              onClick={openMiniCart}
+              className={`relative grid h-10 w-10 place-items-center rounded-full text-ink-muted transition-transform duration-200 hover:bg-surface-muted hover:text-brand-600 ${
+                cartBouncing ? "scale-125 bg-brand-50 text-brand-600" : "scale-100"
+              }`}
+              aria-label={t("cart")}
+            >
+              <CartIcon />
+              {cartCount > 0 && (
+                <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand-500 px-1 text-[10px] font-bold text-white">
+                  {cartCount > 9 ? "9+" : cartCount}
+                </span>
+              )}
+            </button>
+
+            {authenticated ? (
+              <div className="relative" ref={menuRef}>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((open) => !open)}
+                  className="flex items-center gap-2 rounded-full border border-line px-2 py-1.5 text-sm font-medium hover:border-brand-400"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                >
+                  <span className="grid h-6 w-6 place-items-center rounded-full bg-brand-500 text-xs font-bold text-white">
+                    {(user?.name || "U").charAt(0).toUpperCase()}
+                  </span>
+                  <span className="hidden max-w-24 truncate md:block">{user?.name ?? t("account")}</span>
+                </button>
+                {menuOpen && (
+                  <div className="absolute right-0 mt-2 w-52 overflow-hidden rounded-xl border border-line bg-surface py-1 shadow-lg">
+                    <Link
+                      href="/account"
+                      onClick={() => setMenuOpen(false)}
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                    >
+                      {t("myAccount")}
+                    </Link>
+                    <Link
+                      href="/account/orders"
+                      onClick={() => setMenuOpen(false)}
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                    >
+                      {t("myOrders")}
+                    </Link>
+                    <Link
+                      href="/account/wishlist"
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      {t("wishlist")}
+                    </Link>
+                    <Link
+                      href="/account/notifications"
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      {t("notifications")}
+                      {shownUnread > 0 && (
+                        <Badge tone="brand" className="ml-2">
+                          {shownUnread}
+                        </Badge>
+                      )}
+                    </Link>
+                    <Link
+                      href="/account/addresses"
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      {t("addresses")}
+                    </Link>
+                    <Link
+                      href="/settings"
+                      className="block px-4 py-2 text-sm text-ink hover:bg-surface-muted"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      {t("settings")}
+                    </Link>
+                    <hr className="my-1 border-line" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void logout();
+                      }}
+                      className="block w-full px-4 py-2 text-left text-sm font-medium text-danger hover:bg-danger-soft"
+                    >
+                      {t("signOut")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <Button size="sm" className="ml-1" onClick={() => router.push("/login")}>
+                {t("signIn")}
+              </Button>
+            )}
+          </nav>
+        </div>
+      </header>
+
+      {mobileMenuOpen && (
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/35 backdrop-blur-xs md:hidden"
+        />
+      )}
+
+      {/* Mobile floating cart: appears only when the existing cart has at least one item */}
+      {cartCount > 0 && (
+        <button
+          type="button"
+          onClick={openMiniCart}
+          className={`mobile-cart-fab fixed z-40 grid h-14 w-14 place-items-center rounded-full bg-brand-500 text-white shadow-lg shadow-brand-500/40 ring-2 ring-white transition-transform duration-200 active:scale-95 md:hidden ${
+            cartBouncing ? "scale-110" : "scale-100"
+          }`}
+          aria-label={`${t("cart")} (${cartCount})`}
+        >
+          <CartIcon size={24} />
+          <span className="absolute -right-0.5 -top-0.5 grid h-5 min-w-5 place-items-center rounded-full bg-white px-1 text-[10px] font-extrabold leading-none text-brand-600 ring-2 ring-brand-500">
+            {cartCount > 9 ? "9+" : cartCount}
+          </span>
+        </button>
+      )}
     </>
   );
 }
 
-function SearchIcon() {
+function SearchIcon({ size = 16 }: { size?: number }) {
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden>
       <circle cx="11" cy="11" r="7" stroke="currentColor" strokeWidth="2" />
       <path d="m20 20-3-3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
     </svg>
   );
 }
-function CartIcon() {
+function MenuIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+function CloseIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path d="m6 6 12 12M18 6 6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+function SignInIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path
+        d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 8l4 4-4 4M14 12H4"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+function SignOutIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path
+        d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M14 8l4 4-4 4M18 12H8"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+function CartIcon({ size = 20 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden>
       <path
         d="M3 4h2l2.4 11.2a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.6L21 8H6"
         stroke="currentColor"
