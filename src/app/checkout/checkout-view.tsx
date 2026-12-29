@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Alert, Badge, Button, Field, Input, Spinner, Textarea, cn } from "@/components/ui";
@@ -10,6 +10,7 @@ import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
 import { formatMoney } from "@/lib/format";
 import { detectAddress } from "@/lib/geocode";
+import { flushAnalytics, trackEvent } from "@/lib/analytics";
 import type {
   AddressDto,
   AddressInput,
@@ -122,6 +123,21 @@ export function CheckoutView() {
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [locationNote, setLocationNote] = useState<string | null>(null);
+
+  // Checkout funnel: one "checkout_initiated" event per visit to the checkout page
+  // once the cart is known to contain at least one line.
+  const checkoutTracked = useRef(false);
+  useEffect(() => {
+    if (checkoutTracked.current || !ready || !cart || cart.items.length === 0) return;
+    checkoutTracked.current = true;
+    trackEvent("checkout_initiated", {
+      metadata: {
+        itemCount: cart.itemCount,
+        selectedItems: cart.items.filter((line) => line.selected).length,
+        total: cart.grandTotal,
+      },
+    });
+  }, [ready, cart]);
 
   useEffect(() => {
     let active = true;
@@ -254,6 +270,15 @@ export function CheckoutView() {
         deliveryMethod,
         voucherCode,
       });
+      trackEvent("order_placed", {
+        orderId: receipt.order.id,
+        metadata: {
+          paymentMethod,
+          deliveryMethod,
+          itemCount: cart?.itemCount ?? null,
+        },
+      });
+      flushAnalytics();
       router.push(`/account/orders/${receipt.order.id}?placed=1`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not place your order. Please try again.");

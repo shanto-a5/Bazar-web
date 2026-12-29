@@ -7,6 +7,7 @@ import { SafeImage } from "@/components/safe-image";
 import { Alert, Badge, Button, EmptyState, Input, Spinner } from "@/components/ui";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { trackEvent } from "@/lib/analytics";
 import { formatMoney } from "@/lib/format";
 import type { DeliveryMethodId, PricedCart } from "@/lib/types";
 
@@ -43,15 +44,27 @@ export function CartView() {
     };
   }, [api, deliveryMethod, appliedVoucher]);
 
-  async function mutate(action: () => Promise<PricedCart>, fallback: string) {
+  async function mutate(action: () => Promise<PricedCart>, fallback: string): Promise<boolean> {
     setBusy(true);
     setError(null);
     try {
       setCart(await action());
+      return true;
     } catch (err) {
       setError(err instanceof ApiError ? err.message : fallback);
+      return false;
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function removeLine(line: { id: string; productId: string }) {
+    const ok = await mutate(() => api.removeCartItem(line.id), "Could not remove item.");
+    if (ok) {
+      trackEvent("product_removed_from_cart", {
+        productId: line.productId,
+        metadata: { itemId: line.id },
+      });
     }
   }
 
@@ -145,7 +158,7 @@ export function CartView() {
                           <span className="w-9 text-center text-sm">{line.quantity}</span>
                           <button type="button" className="h-8 w-8 text-lg text-ink-muted disabled:opacity-40" onClick={() => mutate(() => api.patchCartItem(line.id, { quantity: line.quantity + 1 }), "Could not update quantity.")} disabled={busy} aria-label="Increase quantity">+</button>
                         </div>
-                        <button type="button" className="text-sm font-medium text-ink-muted hover:text-danger" onClick={() => mutate(() => api.removeCartItem(line.id), "Could not remove item.")} disabled={busy}>
+                        <button type="button" className="text-sm font-medium text-ink-muted hover:text-danger" onClick={() => void removeLine(line)} disabled={busy}>
                           Remove
                         </button>
                       </div>

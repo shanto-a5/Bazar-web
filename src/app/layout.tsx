@@ -9,6 +9,7 @@ import { QuickAccountProvider } from "@/components/quick-account";
 import { QuickCommerceProvider } from "@/components/quick-commerce";
 import { SessionProvider } from "@/components/session-provider";
 import { PushMessageBridge } from "@/components/push-message-bridge";
+import { AnalyticsTracker } from "@/components/analytics-tracker";
 import { siteDescription, siteName, siteUrl } from "@/lib/config";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
@@ -54,6 +55,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         </a>
         <LanguageProvider>
           <SessionProvider>
+            <AnalyticsTracker />
             <PushMessageBridge />
             <AreaProvider>
               <QuickAccountProvider>

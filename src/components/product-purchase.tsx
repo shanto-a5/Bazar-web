@@ -7,6 +7,7 @@ import { useQuickAccount } from "@/components/quick-account";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { beginProductView, endProductView, trackEvent } from "@/lib/analytics";
 import { effectivePrice, formatMoney } from "@/lib/format";
 import type { Product, ProductVariant } from "@/lib/types";
 
@@ -56,6 +57,13 @@ export function ProductPurchase({
   const outOfStock = variantStock <= 0;
   const isSaved = status === "authenticated" && saved;
 
+  // Active product-view tracking: counts only while the page is visible and
+  // ends exactly once on unmount/navigation.
+  useEffect(() => {
+    beginProductView(product.id, product.categoryId);
+    return () => endProductView();
+  }, [product.id, product.categoryId]);
+
   useEffect(() => {
     if (status !== "authenticated") return;
     let active = true;
@@ -88,6 +96,15 @@ export function ProductPurchase({
         productId: product.id,
         quantity,
         variantId: selectedVariant?.id,
+      });
+      trackEvent("product_added_to_cart", {
+        productId: product.id,
+        categoryId: product.categoryId,
+        metadata: {
+          quantity,
+          variantId: selectedVariant?.id ?? null,
+          source: goToCheckout ? "buy_now" : "add_to_cart",
+        },
       });
       if (goToCheckout) router.push("/checkout");
       else setNotice("Added to cart.");

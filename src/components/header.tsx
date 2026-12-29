@@ -9,6 +9,7 @@ import { useLanguage } from "@/components/language-provider";
 import { useQuickCommerce } from "@/components/quick-commerce";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
+import { trackEvent } from "@/lib/analytics";
 
 export function Header() {
   const router = useRouter();
@@ -94,6 +95,7 @@ export function Header() {
     event.preventDefault();
     event.currentTarget.querySelector("input")?.blur();
     const term = query.trim();
+    if (term) trackEvent("search_performed", { metadata: { query: term } });
     router.push(term ? `/catalogue?search=${encodeURIComponent(term)}` : "/catalogue");
   }
 
