@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ProductGrid } from "@/components/product-card";
-import { EmptyState } from "@/components/ui";
+import { CatalogueResults } from "@/components/catalogue-results";
 import { BazarApi } from "@/lib/api/bazar-api";
 import { createServerClient } from "@/lib/api/client";
-import type { Category } from "@/lib/types";
+import { getServerAreaSlug } from "@/lib/area-server";
+import type { Category, ProductPage } from "@/lib/types";
 
 type SearchParams = Promise<{ search?: string; categoryId?: string; page?: string }>;
 
@@ -28,17 +28,23 @@ export default async function CataloguePage({ searchParams }: { searchParams: Se
   const search = params.search?.trim() ?? "";
   const categoryId = params.categoryId?.trim() ?? "";
   const page = Math.max(1, Number.parseInt(params.page ?? "1", 10) || 1);
+  const initialAreaSlug = (await getServerAreaSlug()) ?? null;
 
   const api = new BazarApi(createServerClient());
   const [productsResult, categoriesResult] = await Promise.allSettled([
-    api.products({ page, pageSize: PAGE_SIZE, search: search || undefined, categoryId: categoryId || undefined }),
+    api.products({
+      page,
+      pageSize: PAGE_SIZE,
+      search: search || undefined,
+      categoryId: categoryId || undefined,
+      area: initialAreaSlug ?? undefined,
+    }),
     api.categories(),
   ]);
 
-  const products = productsResult.status === "fulfilled" ? productsResult.value : null;
+  const products: ProductPage | null = productsResult.status === "fulfilled" ? productsResult.value : null;
   const categories: Category[] = categoriesResult.status === "fulfilled" ? categoriesResult.value.categories : [];
   const activeCategory = categories.find((category) => category.id === categoryId);
-  const totalPages = products ? Math.max(1, Math.ceil(products.total / products.pageSize)) : 1;
 
   return (
     <div className="container-page py-6">
@@ -51,9 +57,6 @@ export default async function CataloguePage({ searchParams }: { searchParams: Se
       <h1 className="text-2xl font-bold text-ink">
         {activeCategory ? activeCategory.name : search ? `Results for “${search}”` : "All products"}
       </h1>
-      {products && (
-        <p className="mt-1 text-sm text-ink-muted">{products.total.toLocaleString()} products found</p>
-      )}
 
       {categories.length > 0 && (
         <div className="no-scrollbar mt-4 flex gap-2 overflow-x-auto pb-1">
@@ -72,45 +75,14 @@ export default async function CataloguePage({ searchParams }: { searchParams: Se
         </div>
       )}
 
-      <div className="mt-6">
-        {products && products.items.length > 0 ? (
-          <ProductGrid products={products.items} />
-        ) : (
-          <EmptyState
-            title="No products found"
-            description={
-              search
-                ? `We could not find anything for “${search}”. Try a different search term.`
-                : "There are no products to show right now. Please check back soon."
-            }
-            action={
-              <Link href="/catalogue" className="text-sm font-semibold text-brand-600 hover:underline">
-                Clear filters
-              </Link>
-            }
-          />
-        )}
-      </div>
-
-      {products && totalPages > 1 && (
-        <nav aria-label="Pagination" className="mt-8 flex items-center justify-center gap-2">
-          <PageLink
-            href={buildHref({ search, categoryId, page: page - 1 })}
-            disabled={page <= 1}
-          >
-            Previous
-          </PageLink>
-          <span className="px-3 text-sm text-ink-muted">
-            Page {page} of {totalPages}
-          </span>
-          <PageLink
-            href={buildHref({ search, categoryId, page: page + 1 })}
-            disabled={page >= totalPages}
-          >
-            Next
-          </PageLink>
-        </nav>
-      )}
+      <CatalogueResults
+        search={search}
+        categoryId={categoryId}
+        page={page}
+        pageSize={PAGE_SIZE}
+        initialPage={products}
+        initialAreaSlug={initialAreaSlug}
+      />
     </div>
   );
 }
@@ -149,32 +121,6 @@ function FilterPill({
           ? "border-brand-500 bg-brand-500 text-white"
           : "border-line bg-surface text-ink-muted hover:border-brand-300 hover:text-brand-600"
       }`}
-    >
-      {children}
-    </Link>
-  );
-}
-
-function PageLink({
-  href,
-  disabled,
-  children,
-}: {
-  href: string;
-  disabled?: boolean;
-  children: React.ReactNode;
-}) {
-  if (disabled) {
-    return (
-      <span className="rounded-full border border-line px-4 py-2 text-sm text-ink-faint opacity-60">
-        {children}
-      </span>
-    );
-  }
-  return (
-    <Link
-      href={href}
-      className="rounded-full border border-line bg-surface px-4 py-2 text-sm font-medium text-ink hover:border-brand-400 hover:text-brand-600"
     >
       {children}
     </Link>

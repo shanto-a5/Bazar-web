@@ -1,45 +1,27 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Badge, Button, EmptyState, Spinner, cn } from "@/components/ui";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { formatRelative } from "@/lib/format";
-import type { NotificationDto } from "@/lib/types";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useNotificationMutations, useNotificationsQuery } from "@/lib/queries/notifications";
 import { requestBrowserPushToken } from "@/lib/firebase-messaging";
 
 export default function NotificationsPage() {
   const api = getBrowserApi();
-  const [items, setItems] = useState<NotificationDto[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const userId = useAuthUserId();
+  const notificationsQuery = useNotificationsQuery(userId);
+  const mutations = useNotificationMutations(userId);
+  const [pushBusy, setPushBusy] = useState(false);
   const [pushMessage, setPushMessage] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .notifications()
-      .then((result) => {
-        if (!active) return;
-        setItems(result.notifications);
-        window.dispatchEvent(new CustomEvent("bazar:notification-sync", { detail: result }));
-      })
-      .catch(() => active && setError("Could not load your notifications."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
-
-  useEffect(() => {
-    const sync = (event: Event) => {
-      const detail = (event as CustomEvent<{ notifications: NotificationDto[] }>).detail;
-      if (detail?.notifications) setItems(detail.notifications);
-    };
-    window.addEventListener("bazar:notification-sync", sync);
-    return () => window.removeEventListener("bazar:notification-sync", sync);
-  }, []);
+  const items = notificationsQuery.data?.notifications ?? null;
+  const loadingError = notificationsQuery.isError && !items;
 
   async function enablePush() {
-    setBusy(true);
+    setPushBusy(true);
     setPushMessage(null);
     try {
       const token = await requestBrowserPushToken();
@@ -47,45 +29,46 @@ export default function NotificationsPage() {
       setPushMessage("Browser notifications are enabled on this device.");
     } catch (cause) {
       setPushMessage(cause instanceof Error ? cause.message : "Browser notifications could not be enabled.");
-    } finally { setBusy(false); }
-  }
-
-  async function markRead(id: string) {
-    setItems((prev) => (prev ? prev.map((n) => (n.id === id ? { ...n, read: true } : n)) : prev));
-    try {
-      await api.markNotificationRead(id);
-      const count = await api.unreadNotificationCount();
-      window.dispatchEvent(new CustomEvent("bazar:notification-sync", { detail: count }));
-    } catch {
-      /* optimistic; a refresh would correct it */
-    }
-  }
-
-  async function markAll() {
-    setBusy(true);
-    try {
-      await api.markAllNotificationsRead();
-      setItems((prev) => (prev ? prev.map((n) => ({ ...n, read: true })) : prev));
-      window.dispatchEvent(new CustomEvent("bazar:notification-sync", { detail: { unreadCount: 0 } }));
-    } catch {
-      setError("Could not update notifications.");
     } finally {
-      setBusy(false);
+      setPushBusy(false);
     }
   }
 
-  async function remove(id: string) {
-    setItems((prev) => (prev ? prev.filter((n) => n.id !== id) : prev));
-    try {
-      await api.deleteNotification(id);
-      const count = await api.unreadNotificationCount();
-      window.dispatchEvent(new CustomEvent("bazar:notification-sync", { detail: count }));
-    } catch {
-      setError("Could not delete the notification.");
-    }
+  function markRead(id: string, wasUnread: boolean) {
+    setActionError(null);
+    mutations.markRead.mutate(
+      { id, wasUnread },
+      { onError: () => setActionError("Could not update the notification. Please try again.") },
+    );
   }
 
-  if (error && !items) return <EmptyState title="Something went wrong" description={error} />;
+  function markAll() {
+    setActionError(null);
+    mutations.markAll.mutate(undefined, {
+      onError: () => setActionError("Could not update notifications."),
+    });
+  }
+
+  function remove(id: string) {
+    setActionError(null);
+    mutations.remove.mutate(id, {
+      onError: () => setActionError("Could not delete the notification."),
+    });
+  }
+
+  if (loadingError) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load your notifications."
+        action={
+          <Button variant="outline" size="sm" onClick={() => void notificationsQuery.refetch()}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
   if (!items) {
     return (
       <div className="flex justify-center py-20">
@@ -95,6 +78,7 @@ export default function NotificationsPage() {
   }
 
   const hasUnread = items.some((n) => !n.read);
+  const busy = pushBusy || mutations.markAll.isPending || mutations.remove.isPending;
 
   return (
     <div className="flex flex-col gap-5">
@@ -106,6 +90,10 @@ export default function NotificationsPage() {
         </div>
       </div>
       {pushMessage && <p className="text-sm text-ink-muted" role="status">{pushMessage}</p>}
+      {actionError && <p className="text-sm text-danger" role="alert">{actionError}</p>}
+      {notificationsQuery.isFetching && items.length > 0 && (
+        <p className="text-xs text-ink-faint" role="status">Refreshing…</p>
+      )}
 
       {items.length === 0 ? (
         <EmptyState title="No notifications" description="Order updates and offers will appear here." />
@@ -124,11 +112,21 @@ export default function NotificationsPage() {
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
                   {!notification.read && (
-                    <button type="button" className="text-xs font-medium text-brand-600 hover:underline" onClick={() => markRead(notification.id)}>
+                    <button
+                      type="button"
+                      className="text-xs font-medium text-brand-600 hover:underline disabled:opacity-50"
+                      disabled={mutations.markRead.isPending}
+                      onClick={() => markRead(notification.id, true)}
+                    >
                       Mark read
                     </button>
                   )}
-                  <button type="button" className="text-xs font-medium text-ink-faint hover:text-danger" onClick={() => remove(notification.id)}>
+                  <button
+                    type="button"
+                    className="text-xs font-medium text-ink-faint hover:text-danger disabled:opacity-50"
+                    disabled={mutations.remove.isPending}
+                    onClick={() => remove(notification.id)}
+                  >
                     Delete
                   </button>
                 </div>

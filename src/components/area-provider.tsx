@@ -1,8 +1,13 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { getBrowserApi } from "@/lib/api/bazar-api";
+import { writeAreaCookie } from "@/lib/area-cookie";
 import { detectAddress } from "@/lib/geocode";
+import { useAreasQuery } from "@/lib/queries/catalog";
+import { productQueryArea } from "@/lib/queries/keys";
+import { broadcastSync, subscribeToSync } from "@/lib/queries/sync";
 
 const STORAGE_KEY = "bazar.area-shopping.v1";
 
@@ -118,11 +123,46 @@ function writeSavedArea(area: AreaRef, pendingDiscovery: boolean): void {
 
 export function AreaProvider({ children }: { children: React.ReactNode }) {
   const api = getBrowserApi();
+  const queryClient = useQueryClient();
+  const areasQuery = useAreasQuery();
+  const areas = useMemo<AreaRef[]>(() => areasQuery.data?.areas ?? [], [areasQuery.data]);
+  const refetchAreas = areasQuery.refetch;
+
   const [hydrated, setHydrated] = useState(false);
   const [area, setArea] = useState<AreaRef | null>(null);
-  const [areas, setAreas] = useState<AreaRef[]>([]);
   const [selectorOpen, setSelectorOpen] = useState(false);
+  const areaRef = useRef<AreaRef | null>(area);
+  useEffect(() => {
+    areaRef.current = area;
+  }, [area]);
 
+  // Cancel in-flight product queries belonging to a different area so obsolete
+  // responses can never land after the shopper switches area.
+  const cancelObsoleteAreaQueries = useCallback(
+    (nextSlug: string) => {
+      void queryClient.cancelQueries({
+        predicate: (query) => {
+          const queryArea = productQueryArea(query.queryKey);
+          return queryArea !== null && queryArea !== nextSlug;
+        },
+      });
+    },
+    [queryClient],
+  );
+
+  const applyArea = useCallback(
+    (next: AreaRef, options: { broadcast?: boolean } = {}) => {
+      const previousSlug = areaRef.current?.slug ?? null;
+      writeSavedArea(next, false);
+      writeAreaCookie(next.slug);
+      setArea(next);
+      if (previousSlug !== next.slug) cancelObsoleteAreaQueries(next.slug);
+      if (options.broadcast !== false) broadcastSync({ type: "area-changed", area: next });
+    },
+    [cancelObsoleteAreaQueries],
+  );
+
+  // Hydrate from localStorage; keep the server-readable cookie in sync.
   useEffect(() => {
     let active = true;
     const { area: saved, pendingDiscovery } = readSavedArea();
@@ -130,6 +170,7 @@ export function AreaProvider({ children }: { children: React.ReactNode }) {
       if (!active) return;
       setArea(saved);
       setHydrated(true);
+      if (saved) writeAreaCookie(saved.slug);
     });
 
     if (saved && pendingDiscovery) {
@@ -141,33 +182,49 @@ export function AreaProvider({ children }: { children: React.ReactNode }) {
         .catch(() => undefined);
     }
 
-    void api
-      .areas()
-      .then(({ areas: result }) => {
-        if (!active) return;
-        setAreas(result);
-        if (saved) {
-          const match = result.find((a) => a.slug === saved.slug);
-          if (match && match.name !== saved.name) {
-            setArea(match);
-            writeSavedArea(match, false);
-          }
-        }
-      })
-      .catch(() => undefined);
-
     return () => {
       active = false;
     };
   }, [api]);
 
-  const selectKnownArea = useCallback(async (picked: AreaRef) => {
-    const clean = toAreaRef(picked.name) ?? picked;
-    const next: AreaRef = { name: clean.name, slug: picked.slug || clean.slug };
-    writeSavedArea(next, false);
-    setArea(next);
-    setSelectorOpen(false);
-  }, []);
+  // Canonicalise the saved display name against the server area list.
+  useEffect(() => {
+    const current = areaRef.current;
+    if (!current || areas.length === 0) return;
+    const match = areas.find((item) => item.slug === current.slug);
+    if (match && match.name !== current.name) {
+      writeSavedArea(match, false);
+      writeAreaCookie(match.slug);
+      setArea(match);
+    }
+  }, [areas]);
+
+  // Cross-tab area sync: another tab changed area → adopt it without rebroadcast.
+  useEffect(() => {
+    return subscribeToSync((message) => {
+      if (message.type !== "area-changed") return;
+      const next = message.area;
+      if (!next?.slug || areaRef.current?.slug === next.slug) return;
+      writeSavedArea(next, false);
+      writeAreaCookie(next.slug);
+      setArea(next);
+      cancelObsoleteAreaQueries(next.slug);
+    });
+  }, [cancelObsoleteAreaQueries]);
+
+  const selectKnownArea = useCallback(
+    async (picked: AreaRef) => {
+      const clean = toAreaRef(picked.name) ?? picked;
+      const next: AreaRef = { name: clean.name, slug: picked.slug || clean.slug };
+      if (areaRef.current?.slug === next.slug) {
+        setSelectorOpen(false);
+        return;
+      }
+      applyArea(next);
+      setSelectorOpen(false);
+    },
+    [applyArea],
+  );
 
   const submitTypedArea = useCallback(
     async (typedName: string) => {
@@ -178,6 +235,10 @@ export function AreaProvider({ children }: { children: React.ReactNode }) {
         await selectKnownArea(known);
         return;
       }
+      if (areaRef.current?.slug === ref.slug) {
+        setSelectorOpen(false);
+        return;
+      }
       let reported = false;
       try {
         await api.discoverArea(ref.name);
@@ -186,19 +247,21 @@ export function AreaProvider({ children }: { children: React.ReactNode }) {
         reported = false;
       }
       writeSavedArea(ref, !reported);
+      writeAreaCookie(ref.slug);
       setArea(ref);
+      cancelObsoleteAreaQueries(ref.slug);
+      broadcastSync({ type: "area-changed", area: ref });
       setSelectorOpen(false);
     },
-    [api, areas, selectKnownArea],
+    [api, areas, cancelObsoleteAreaQueries, selectKnownArea],
   );
 
   const openSelector = useCallback(() => {
     setSelectorOpen(true);
-    void api
-      .areas()
-      .then(({ areas: result }) => setAreas(result))
-      .catch(() => undefined);
-  }, [api]);
+    // Refresh the area list when the selector opens (uses the query cache while
+    // the refresh is in flight).
+    void refetchAreas();
+  }, [refetchAreas]);
 
   const closeSelector = useCallback(() => {
     if (area) setSelectorOpen(false);

@@ -49,8 +49,10 @@ npm run start
 ## Quality checks
 
 ```bash
-npm run lint     # ESLint (next/core-web-vitals + TypeScript rules)
-npm run build    # type-checks, then builds
+npm run lint       # ESLint (next/core-web-vitals + TypeScript rules)
+npm test           # Vitest (cache, catalogue, cart/checkout, account, security)
+npm run test:watch # Vitest watch mode
+npm run build      # type-checks, then builds
 ```
 
 ## Environment variables
@@ -78,6 +80,13 @@ npm run build    # type-checks, then builds
   wishlist, addresses, notifications, reviews, followed stores, and profile &
   security (update details, change or set initial password, sign out everywhere).
 - **Store following** and **wishlist** with optimistic UI where safe.
+- **Caching & synchronization:** one browser TanStack Query client with typed,
+  area- and user-scoped keys, background revalidation, bounded prefetch,
+  offline read-only public catalogue persistence (IndexedDB), cross-tab sync,
+  push-driven invalidation, server-authoritative checkout preview and stable
+  order idempotency keys. See
+  [`BAZAR_WEB_CACHING_IMPLEMENTATION_REPORT.md`](./BAZAR_WEB_CACHING_IMPLEMENTATION_REPORT.md)
+  for policies, invalidation map, measured performance and deployment notes.
 
 ## Limitations
 
@@ -94,6 +103,7 @@ npm run build    # type-checks, then builds
   `category/[id]`, `product/[id]`, `store/[id]`; private area under `account`,
   plus `cart` and `checkout`.
 - `src/lib/api` — the single typed HTTP surface (`client.ts`, `bazar-api.ts`).
+- `src/lib/queries` — query keys, cache policies, hooks, persistence and sync.
 - `src/lib/shared` — pure rules ported from the mobile app (money, pricing,
   delivery, order status, catalogue rules).
 - `src/lib` — domain types, config, formatting, labels and SEO helpers.

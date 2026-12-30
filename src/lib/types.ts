@@ -546,6 +546,10 @@ export interface OrderReceiptDto {
   order: OrderDto;
   sellerOrders: SellerOrderDto[];
   payment: OrderPaymentDto | null;
+  /** Live cart snapshot after the order was placed (server-authoritative). */
+  cart?: PricedCart | null;
+  /** True only when this response created a new order. */
+  created?: boolean;
 }
 
 export interface OrderDetailDto {
@@ -554,11 +558,28 @@ export interface OrderDetailDto {
   payment: OrderPaymentDto[];
 }
 
+export interface BuyNowItemInput {
+  productId: string;
+  variantId?: string;
+  quantity: number;
+}
+
 export interface CheckoutInput {
   address: AddressInput;
   paymentMethod: PaymentMethod;
   deliveryMethod?: DeliveryMethodId;
   voucherCode?: string;
+  /**
+   * Stable key for one logical order attempt. Retries/reconciliation of the
+   * same attempt reuse it so the server can replay the original receipt
+   * instead of creating a duplicate order.
+   */
+  idempotencyKey?: string;
+  /**
+   * Buy-now lines purchased directly, without touching or clearing the
+   * customer's stored cart. Server prices and validates every line.
+   */
+  buyNowItems?: BuyNowItemInput[];
 }
 
 export interface CheckoutPreview {

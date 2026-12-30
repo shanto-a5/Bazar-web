@@ -4,11 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Alert, Badge, Button, cn } from "@/components/ui";
 import { useQuickAccount } from "@/components/quick-account";
+import { useQuickCommerce } from "@/components/quick-commerce";
 import { useSession } from "@/components/session-provider";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
 import { beginProductView, endProductView, trackEvent } from "@/lib/analytics";
 import { effectivePrice, formatMoney } from "@/lib/format";
+import { useWishlistMutations, useWishlistQuery } from "@/lib/queries/account";
+import { useCartMutations } from "@/lib/queries/cart";
+import { useAuthUserId } from "@/lib/queries/use-auth";
 import type { Product, ProductVariant } from "@/lib/types";
 
 export function ProductPurchase({
@@ -20,8 +23,12 @@ export function ProductPurchase({
 }) {
   const router = useRouter();
   const { status, user } = useSession();
+  const userId = useAuthUserId();
   const { present } = useQuickAccount();
-  const api = getBrowserApi();
+  const { buyNowProduct } = useQuickCommerce();
+  const cartMutations = useCartMutations(userId);
+  const wishlistQuery = useWishlistQuery(userId);
+  const wishlistMutations = useWishlistMutations(userId);
 
   const attributeNames = useMemo(() => {
     if (!product.hasVariants) return [];
@@ -36,7 +43,6 @@ export function ProductPurchase({
   const [quantity, setQuantity] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedVariant: ProductVariant | undefined = useMemo(() => {
@@ -55,7 +61,9 @@ export function ProductPurchase({
   const variantStock = selectedVariant ? selectedVariant.stock : availableStock;
   const maxQuantity = Math.max(1, variantStock);
   const outOfStock = variantStock <= 0;
-  const isSaved = status === "authenticated" && saved;
+  const saved = status === "authenticated" && Boolean(wishlistQuery.data?.items.some((item) => item.productId === product.id));
+  const wishlistBusy = wishlistMutations.add.isPending || wishlistMutations.remove.isPending;
+  const sessionBusy = status === "loading" || status === "reconnecting";
 
   // Active product-view tracking: counts only while the page is visible and
   // ends exactly once on unmount/navigation.
@@ -64,20 +72,6 @@ export function ProductPurchase({
     return () => endProductView();
   }, [product.id, product.categoryId]);
 
-  useEffect(() => {
-    if (status !== "authenticated") return;
-    let active = true;
-    api
-      .wishlist()
-      .then(({ items }) => {
-        if (active) setSaved(items.some((item) => item.productId === product.id));
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [api, product.id, status]);
-
   function requireAuth(): boolean {
     if (status === "authenticated") return true;
     router.push(`/login?next=${encodeURIComponent(`/product/${product.id}`)}`);
@@ -85,14 +79,15 @@ export function ProductPurchase({
   }
 
   /**
-   * Adds the selected line to the cart and, if asked, continues to checkout.
-   * Runs after the session exists (immediately for a signed-in shopper, or as
-   * the deferred continuation of the phone-only prompt for a guest).
+   * Adds the selected line to the cart (and nothing else). Runs after the
+   * session exists — immediately for a signed-in shopper, or as the deferred
+   * continuation of the phone-only prompt for a guest.
    */
-  async function commitPurchase(goToCheckout: boolean) {
+  async function commitAddToCart() {
     setBusy(true);
+    setError(null);
     try {
-      await api.addCartItem({
+      await cartMutations.addItem.mutateAsync({
         productId: product.id,
         quantity,
         variantId: selectedVariant?.id,
@@ -103,11 +98,10 @@ export function ProductPurchase({
         metadata: {
           quantity,
           variantId: selectedVariant?.id ?? null,
-          source: goToCheckout ? "buy_now" : "add_to_cart",
+          source: "add_to_cart",
         },
       });
-      if (goToCheckout) router.push("/checkout");
-      else setNotice("Added to cart.");
+      setNotice("Added to cart.");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not add to cart.");
     } finally {
@@ -115,25 +109,45 @@ export function ProductPurchase({
     }
   }
 
-  /**
-   * The purchase action. A signed-in shopper goes straight through; a guest
-   * gets the phone-only prompt instead of a sign-in wall, and the same purchase
-   * resumes once the session exists. The selected variant and quantity are held
-   * in component state, so they survive the prompt.
-   */
-  function purchase(goToCheckout: boolean) {
+  function addToCart() {
     setError(null);
     setNotice(null);
     if (product.hasVariants && !selectedVariant) {
       setError("Please choose all options first.");
       return;
     }
-    if (status === "loading") return;
+    if (sessionBusy) return;
     if (status === "authenticated") {
-      void commitPurchase(goToCheckout);
+      void commitAddToCart();
       return;
     }
-    present({ onAuthenticated: () => void commitPurchase(goToCheckout) });
+    present({ onAuthenticated: () => void commitAddToCart() });
+  }
+
+  /**
+   * Buy Now purchases only the selected product/quantity through a dedicated
+   * buy-now order (server-priced `buyNowItems`); it never adds to or clears the
+   * customer's stored cart and never orders unrelated cart lines.
+   */
+  function buyNow() {
+    setError(null);
+    setNotice(null);
+    if (product.hasVariants && !selectedVariant) {
+      setError("Please choose all options first.");
+      return;
+    }
+    if (outOfStock) return;
+    if (sessionBusy) return;
+    trackEvent("product_added_to_cart", {
+      productId: product.id,
+      categoryId: product.categoryId,
+      metadata: {
+        quantity,
+        variantId: selectedVariant?.id ?? null,
+        source: "buy_now",
+      },
+    });
+    buyNowProduct(product, { variantId: selectedVariant?.id, quantity });
   }
 
   async function toggleWishlist() {
@@ -141,9 +155,8 @@ export function ProductPurchase({
     setBusy(true);
     setError(null);
     try {
-      if (saved) await api.removeWishlistItem(product.id);
-      else await api.addWishlistItem(product.id);
-      setSaved(!saved);
+      if (saved) await wishlistMutations.remove.mutateAsync(product.id);
+      else await wishlistMutations.add.mutateAsync(product.id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not update wishlist.");
     } finally {
@@ -218,8 +231,8 @@ export function ProductPurchase({
         <Button
           size="lg"
           fullWidth
-          disabled={busy || outOfStock || !variantReady || status === "loading"}
-          onClick={() => purchase(false)}
+          disabled={busy || outOfStock || !variantReady || sessionBusy}
+          onClick={addToCart}
         >
           {busy ? "Adding…" : "Add to cart"}
         </Button>
@@ -227,15 +240,15 @@ export function ProductPurchase({
           size="lg"
           fullWidth
           variant="outline"
-          disabled={busy || outOfStock || !variantReady || status === "loading"}
-          onClick={() => purchase(true)}
+          disabled={busy || outOfStock || !variantReady || sessionBusy}
+          onClick={buyNow}
         >
           Buy now
         </Button>
       </div>
 
-      <Button variant="ghost" onClick={toggleWishlist} disabled={busy} className="self-start">
-        {isSaved ? "♥ Saved to wishlist" : "♡ Save to wishlist"}
+      <Button variant="ghost" onClick={toggleWishlist} disabled={busy || wishlistBusy} className="self-start">
+        {saved ? "♥ Saved to wishlist" : "♡ Save to wishlist"}
       </Button>
 
       {user && !user.hasPassword && (

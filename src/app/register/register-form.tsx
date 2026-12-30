@@ -6,6 +6,7 @@ import { Alert, Button, Field, Input } from "@/components/ui";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { migrateGuestCart } from "@/lib/guest-cart";
 
 export function RegisterForm({ next }: { next: string }) {
   const router = useRouter();
@@ -34,6 +35,7 @@ export function RegisterForm({ next }: { next: string }) {
         password: form.password,
       });
       adoptSession(result);
+      await migrateGuestCart(getBrowserApi(), result.user.id).catch(() => undefined);
       router.push(next);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not create your account.");

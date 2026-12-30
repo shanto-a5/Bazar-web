@@ -1,30 +1,34 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Badge, EmptyState, Spinner } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { formatDate, formatMoney } from "@/lib/format";
 import { orderStatusLabel, orderStatusTone, paymentMethodLabel } from "@/lib/labels";
-import type { OrderDto } from "@/lib/types";
+import { useOrdersQuery } from "@/lib/queries/orders";
+import { useAuthUserId } from "@/lib/queries/use-auth";
 
 export default function OrdersPage() {
-  const api = getBrowserApi();
-  const [orders, setOrders] = useState<OrderDto[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const userId = useAuthUserId();
+  const ordersQuery = useOrdersQuery(userId);
+  const orders = ordersQuery.data?.orders ?? null;
 
-  useEffect(() => {
-    let active = true;
-    api
-      .orders()
-      .then((result) => active && setOrders(result.orders))
-      .catch(() => active && setError("Could not load your orders."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
-
-  if (error) return <EmptyState title="Something went wrong" description={error} />;
+  if (ordersQuery.isError && !orders) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load your orders."
+        action={
+          <button
+            type="button"
+            onClick={() => void ordersQuery.refetch()}
+            className="text-sm font-semibold text-brand-600 hover:underline"
+          >
+            Try again
+          </button>
+        }
+      />
+    );
+  }
   if (!orders) {
     return (
       <div className="flex justify-center py-20">
@@ -35,7 +39,14 @@ export default function OrdersPage() {
 
   return (
     <div className="flex flex-col gap-5">
-      <h1 className="text-2xl font-bold text-ink">My orders</h1>
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="text-2xl font-bold text-ink">My orders</h1>
+        {ordersQuery.isFetching && (
+          <span className="text-xs font-medium text-ink-faint" role="status">
+            Refreshing…
+          </span>
+        )}
+      </div>
       {orders.length === 0 ? (
         <EmptyState
           title="No orders yet"

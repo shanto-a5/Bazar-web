@@ -11,27 +11,38 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useArea } from "@/components/area-provider";
 import { useLanguage } from "@/components/language-provider";
 import { useQuickAccount } from "@/components/quick-account";
 import { SafeImage } from "@/components/safe-image";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
+import { ApiError } from "@/lib/api/client";
 import { discountPercent, effectivePrice, formatMoney } from "@/lib/format";
-import type { AddressDto, AddressInput, PricedCartLine, Product } from "@/lib/types";
+import {
+  addGuestCartLine,
+  buildGuestCartMergePlan,
+  clearGuestCart,
+  clearGuestCartMigrationSuppression,
+  GUEST_CART_EVENT,
+  GUEST_CART_KEY,
+  migrateGuestCart,
+  readGuestCart,
+  suppressGuestCartMigration,
+  updateGuestCartLine,
+  type GuestCartLine,
+} from "@/lib/guest-cart";
+import { OrderAttemptKeys, orderAttemptFingerprint } from "@/lib/idempotency";
+import { useCartMutations, useCartQuery, refreshCart } from "@/lib/queries/cart";
+import { useProductQuery } from "@/lib/queries/catalog";
+import { queryKeys } from "@/lib/queries/keys";
+import { applyOrderReceipt } from "@/lib/queries/mutations";
+import { cachePolicy } from "@/lib/queries/policies";
+import { broadcastSync } from "@/lib/queries/sync";
+import type { AddressDto, AddressInput, BuyNowItemInput, PricedCartLine, Product, ProductDetail, ProductVariant } from "@/lib/types";
 
-const GUEST_CART_KEY = "bazar.guest_cart.v1";
 const SUCCESS_DURATION_MS = 1000;
-
-interface GuestCartLine {
-  id: string;
-  productId: string;
-  name: string;
-  image?: string;
-  unitPrice: number;
-  quantity: number;
-  variantId?: string;
-}
 
 interface MiniCartDisplayLine {
   id: string;
@@ -42,27 +53,6 @@ interface MiniCartDisplayLine {
   quantity: number;
   subtotal: number;
   variantId?: string;
-}
-
-function readGuestCart(): GuestCartLine[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(GUEST_CART_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeGuestCart(lines: GuestCartLine[]): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(GUEST_CART_KEY, JSON.stringify(lines));
-  } catch {
-    /* ignore storage errors */
-  }
 }
 
 function buildOrderAddress(params: {
@@ -111,6 +101,17 @@ function buildOrderAddress(params: {
   };
 }
 
+function snapshotDetail(product: Product): ProductDetail {
+  return {
+    product,
+    store: null,
+    seller: null,
+    effectivePrice: effectivePrice(product),
+    availableStock: product.stock,
+    visible: product.status === "active",
+  };
+}
+
 interface QuickCommerceContextValue {
   cartCount: number;
   cartBouncing: boolean;
@@ -118,8 +119,8 @@ interface QuickCommerceContextValue {
   closeQuickView: () => void;
   openMiniCart: () => void;
   closeMiniCart: () => void;
-  addProductToCart: (product: Product) => Promise<void>;
-  buyNowProduct: (product: Product) => void;
+  addProductToCart: (product: Product, options?: { variantId?: string; quantity?: number }) => Promise<void>;
+  buyNowProduct: (product: Product, options?: { variantId?: string; quantity?: number }) => void;
   buyNowMiniCart: () => void;
 }
 
@@ -132,28 +133,67 @@ export function useQuickCommerce(): QuickCommerceContextValue {
 }
 
 type PendingOrderTarget =
-  | { kind: "product"; product: Product }
-  | { kind: "cart"; guestSnapshot: GuestCartLine[] };
+  | { kind: "buy-now-product"; product: Product; variantId?: string; quantity: number }
+  | { kind: "buy-now-guest-cart"; guestSnapshot: GuestCartLine[] }
+  | { kind: "cart" };
+
+/** Buy-now lines sent to the server as ids + variants + quantities only. */
+function buildBuyNowItemsForTarget(target: PendingOrderTarget): BuyNowItemInput[] | undefined {
+  if (target.kind === "buy-now-product") {
+    return [
+      {
+        productId: target.product.id,
+        ...(target.variantId ? { variantId: target.variantId } : {}),
+        quantity: Math.max(1, target.quantity),
+      },
+    ];
+  }
+  if (target.kind === "buy-now-guest-cart") return buildGuestCartMergePlan(target.guestSnapshot);
+  return undefined;
+}
 
 export function QuickCommerceProvider({ children }: { children: ReactNode }) {
   const api = getBrowserApi();
   const router = useRouter();
   const pathname = usePathname();
+  const queryClient = useQueryClient();
   const { status, user } = useSession();
   const { present: presentQuickAccount } = useQuickAccount();
   const { area } = useArea();
+  const areaName = area?.name;
   const { t } = useLanguage();
 
   const authenticated = status === "authenticated" && Boolean(user);
+  const userId = authenticated && user ? user.id : null;
   const userRef = useRef(user);
   useEffect(() => {
     userRef.current = user;
   }, [user]);
 
+  const cartQuery = useCartQuery(userId);
+  const cartMutations = useCartMutations(userId);
+  const addItemMutation = cartMutations.addItem;
+  const updateItemMutation = cartMutations.updateItem;
+  const removeItemMutation = cartMutations.removeItem;
+
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
+  const [variantSelectionState, setVariantSelectionState] = useState<{
+    productId: string | null;
+    values: Record<string, string>;
+  }>({ productId: null, values: {} });
+  const quickViewId = quickViewProduct?.id ?? null;
+  const variantSelection = useMemo(
+    () => (variantSelectionState.productId === quickViewId ? variantSelectionState.values : {}),
+    [variantSelectionState, quickViewId],
+  );
+  const selectVariantAttribute = (name: string, value: string) => {
+    setVariantSelectionState((prev) => ({
+      productId: quickViewId,
+      values: { ...(prev.productId === quickViewId ? prev.values : {}), [name]: value },
+    }));
+  };
   const [miniCartOpen, setMiniCartOpen] = useState(false);
 
-  const [remoteLines, setRemoteLines] = useState<PricedCartLine[]>([]);
   const [guestLines, setGuestLines] = useState<GuestCartLine[]>([]);
   const [cartBouncing, setCartBouncing] = useState(false);
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
@@ -162,6 +202,17 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
   const [loadingStepIndex, setLoadingStepIndex] = useState(0);
   const [orderError, setOrderError] = useState<string | null>(null);
   const [orderSuccessVisible, setOrderSuccessVisible] = useState(false);
+
+  const attemptKeysRef = useRef(new OrderAttemptKeys());
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    };
+  }, []);
 
   const orderLoadingSteps = useMemo(
     () => [
@@ -191,47 +242,59 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
     setTimeout(() => setCartBouncing(false), 500);
   }, []);
 
-  const refreshRemoteCart = useCallback(
-    async (force = false) => {
-      if (!authenticated && !force) return;
-      try {
-        const cart = await api.cart();
-        const allLines = (cart.groups ?? []).flatMap((g) => g.items);
-        setRemoteLines(allLines);
-      } catch {
-        /* ignore transient fetch failure */
-      }
-    },
-    [api, authenticated],
-  );
-
+  // Guest cart hydration + live sync (same-tab custom event + cross-tab storage).
   useEffect(() => {
-    if (!authenticated) return;
-    let active = true;
-    api
-      .cart()
-      .then((cart) => {
-        if (active) {
-          setRemoteLines((cart.groups ?? []).flatMap((g) => g.items));
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
+    const sync = () => setGuestLines(readGuestCart());
+    sync();
+    window.addEventListener(GUEST_CART_EVENT, sync);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === GUEST_CART_KEY) sync();
     };
-  }, [api, authenticated]);
-
-  // Hydrate the guest cart after mount so the first client render matches SSR.
-  useEffect(() => {
-    let active = true;
-    const saved = readGuestCart();
-    void Promise.resolve().then(() => {
-      if (active) setGuestLines(saved);
-    });
+    window.addEventListener("storage", onStorage);
     return () => {
-      active = false;
+      window.removeEventListener(GUEST_CART_EVENT, sync);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
+
+  // Quick view background revalidation: the list snapshot renders immediately,
+  // then the fresh product detail replaces price/stock/variants when it lands.
+  const quickViewDetailQuery = useProductQuery(quickViewProduct?.id ?? null, {
+    enabled: Boolean(quickViewProduct),
+    initialData: quickViewProduct ? snapshotDetail(quickViewProduct) : undefined,
+    initialDataUpdatedAt: 0,
+  });
+  const viewProduct = quickViewDetailQuery.data?.product ?? quickViewProduct;
+  const availableStock = quickViewDetailQuery.data?.availableStock ?? viewProduct?.stock ?? 0;
+
+  const variantAttributeNames = useMemo(() => {
+    if (!viewProduct?.hasVariants) return [];
+    const names = new Set<string>();
+    for (const variant of viewProduct.variants ?? []) {
+      for (const key of Object.keys(variant.attributes ?? {})) names.add(key);
+    }
+    return [...names];
+  }, [viewProduct]);
+
+  const selectedVariant: ProductVariant | undefined = useMemo(() => {
+    if (!viewProduct?.hasVariants) return undefined;
+    const variants = viewProduct.variants ?? [];
+    if (variants.length === 1) return variants[0];
+    const complete = variantAttributeNames.every((name) => variantSelection[name]);
+    if (!complete) return undefined;
+    return variants.find((variant) =>
+      variantAttributeNames.every((name) => variant.attributes?.[name] === variantSelection[name]),
+    );
+  }, [variantAttributeNames, variantSelection, viewProduct]);
+
+  const variantReady = !viewProduct?.hasVariants || Boolean(selectedVariant);
+  const viewUnitPrice = viewProduct
+    ? selectedVariant?.price && selectedVariant.price > 0
+      ? selectedVariant.price
+      : effectivePrice(viewProduct)
+    : 0;
+  const viewStock = selectedVariant ? selectedVariant.stock : availableStock;
+  const viewOutOfStock = viewStock <= 0;
 
   // STEP 3.2: Browser History Back-Button Hijacking (`window.history.pushState` + `popstate`)
   const pushModalHistory = useCallback(() => {
@@ -288,12 +351,12 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
     setQuickViewProduct(null);
     setMiniCartOpen(true);
     if (authenticated) {
-      void refreshRemoteCart();
+      refreshCart(queryClient, userId);
     } else {
       setGuestLines(readGuestCart());
     }
     pushModalHistory();
-  }, [authenticated, refreshRemoteCart, pushModalHistory]);
+  }, [authenticated, pushModalHistory, queryClient, userId]);
 
   const closeMiniCart = useCallback(() => {
     setMiniCartOpen(false);
@@ -302,69 +365,53 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
   }, [popModalHistoryIfNeeded]);
 
   const addProductToCart = useCallback(
-    async (product: Product) => {
+    async (product: Product, options: { variantId?: string; quantity?: number } = {}) => {
       setOrderError(null);
-      const variantId = product.hasVariants && product.variants?.length ? product.variants[0].id : undefined;
+      const quantity = Math.max(1, Math.floor(options.quantity ?? 1));
+      const variantId =
+        options.variantId ?? (product.hasVariants && product.variants?.length ? product.variants[0].id : undefined);
       triggerBounce();
       setJustAddedId(product.id);
       setTimeout(() => {
         setJustAddedId((curr) => (curr === product.id ? null : curr));
       }, 900);
 
-      if (authenticated) {
+      if (authenticated && userId) {
         try {
-          const updated = await api.addCartItem({ productId: product.id, quantity: 1, variantId });
-          setRemoteLines((updated.groups ?? []).flatMap((g) => g.items));
+          await addItemMutation.mutateAsync({ productId: product.id, quantity, variantId });
         } catch (err) {
           setOrderError(err instanceof Error ? err.message : "Could not add to cart");
         }
       } else {
-        const current = readGuestCart();
-        const existing = current.find(
-          (line) => line.productId === product.id && (line.variantId ?? undefined) === (variantId ?? undefined),
-        );
-        const price = effectivePrice(product);
-        if (existing) {
-          existing.quantity += 1;
-        } else {
-          current.push({
-            id: `guest_${product.id}_${variantId ?? "base"}`,
-            productId: product.id,
-            name: product.name,
-            image: product.images?.[0],
-            unitPrice: price,
-            quantity: 1,
-            variantId,
-          });
-        }
-        writeGuestCart(current);
-        setGuestLines([...current]);
+        const next = addGuestCartLine({
+          productId: product.id,
+          name: product.name,
+          image: product.images?.[0],
+          unitPrice: effectivePrice(product),
+          variantId,
+          quantity,
+        });
+        setGuestLines(next);
       }
     },
-    [api, authenticated, triggerBounce],
+    [addItemMutation, authenticated, triggerBounce, userId],
   );
 
   const updateLineQuantity = useCallback(
     async (line: MiniCartDisplayLine, nextQty: number) => {
-      if (authenticated) {
+      if (authenticated && userId) {
         try {
-          const updated =
-            nextQty <= 0 ? await api.removeCartItem(line.id) : await api.patchCartItem(line.id, { quantity: nextQty });
-          setRemoteLines((updated.groups ?? []).flatMap((g) => g.items));
+          if (nextQty <= 0) await removeItemMutation.mutateAsync(line.id);
+          else await updateItemMutation.mutateAsync({ itemId: line.id, quantity: nextQty });
         } catch {
-          /* ignore */
+          /* mutation onError invalidates the cart so the UI returns to server truth */
         }
       } else {
-        const current = readGuestCart();
-        const next =
-          nextQty <= 0
-            ? current.filter((item) => item.id !== line.id)
-            : current.map((item) => (item.id === line.id ? { ...item, quantity: nextQty } : item));
-        writeGuestCart(next);
+        const next = updateGuestCartLine(line.id, nextQty);
         setGuestLines(next);
       }
     },
-    [api, authenticated],
+    [authenticated, removeItemMutation, updateItemMutation, userId],
   );
 
   const triggerOrderSuccess = useCallback(() => {
@@ -375,7 +422,7 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
     historyPushedRef.current = false;
     setOrderSuccessVisible(true);
 
-    setTimeout(() => {
+    successTimerRef.current = setTimeout(() => {
       setOrderSuccessVisible(false);
       if (pathname !== "/") {
         router.push("/");
@@ -384,34 +431,32 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
   }, [pathname, router]);
 
   const executeOneClickOrder = useCallback(
-    async (params: {
-      target: PendingOrderTarget;
-      userName?: string;
-      phone?: string;
-    }) => {
+    async (params: { target: PendingOrderTarget }) => {
       setLoadingStepIndex(0);
       setPlacingOrder(true);
       setOrderError(null);
       try {
-        if (params.target.kind === "product") {
-          const p = params.target.product;
-          const variantId = p.hasVariants && p.variants?.length ? p.variants[0].id : undefined;
-          await api.addCartItem({ productId: p.id, quantity: 1, variantId });
-        } else if (params.target.guestSnapshot.length > 0) {
-          for (const item of params.target.guestSnapshot) {
-            await api.addCartItem({
-              productId: item.productId,
-              quantity: item.quantity,
-              variantId: item.variantId,
-            });
-          }
-          writeGuestCart([]);
-          setGuestLines([]);
+        let activeUser = userRef.current;
+        if (!activeUser) activeUser = await api.me().catch(() => null);
+        const activeUserId = activeUser?.id ?? null;
+
+        const buyNowItems = buildBuyNowItemsForTarget(params.target);
+        if (params.target.kind === "buy-now-guest-cart" && (!buyNowItems || buyNowItems.length === 0)) {
+          setPlacingOrder(false);
+          setOrderError("Your cart is empty.");
+          return;
         }
 
         let defaultAddress: AddressDto | null = null;
         try {
-          const { addresses } = await api.addresses();
+          const addressesResult = activeUserId
+            ? await queryClient.fetchQuery({
+                queryKey: queryKeys.user(activeUserId).addresses(),
+                queryFn: ({ signal }) => api.addresses({ signal }),
+                staleTime: cachePolicy.addresses.staleTime,
+              })
+            : await api.addresses();
+          const addresses = addressesResult.addresses;
           defaultAddress = addresses.find((a) => a.isDefault) ?? addresses[0] ?? null;
         } catch {
           defaultAddress = null;
@@ -419,83 +464,119 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
 
         const orderAddress = buildOrderAddress({
           cached: defaultAddress,
-          areaName: area?.name,
-          userName: params.userName ?? userRef.current?.name,
-          phone: params.phone ?? userRef.current?.phone,
+          areaName,
+          userName: activeUser?.name,
+          phone: activeUser?.phone,
         });
 
-        await api.createOrder({
+        const fingerprint = orderAttemptFingerprint({
+          userId: activeUserId,
+          target: params.target.kind,
+          buyNowItems: buyNowItems ?? "stored-cart",
           address: orderAddress,
           paymentMethod: "cod",
         });
+        const { key } = attemptKeysRef.current.keyFor(fingerprint);
 
-        await refreshRemoteCart(true);
+        const receipt = await api.createOrder({
+          address: orderAddress,
+          paymentMethod: "cod",
+          idempotencyKey: key,
+          ...(buyNowItems ? { buyNowItems } : {}),
+        });
+
+        attemptKeysRef.current.reset();
+        if (activeUserId) applyOrderReceipt(queryClient, activeUserId, receipt);
+
+        // Buy-now purchases never touch the stored cart; the guest snapshot is
+        // consumed only after the server confirmed the order.
+        if (params.target.kind === "buy-now-guest-cart") {
+          clearGuestCart();
+          setGuestLines([]);
+        }
+        clearGuestCartMigrationSuppression();
+        if (activeUserId) {
+          // Preserve any guest cart lines that were not part of this purchase.
+          void migrateGuestCart(api, activeUserId)
+            .then((result) => {
+              if (result.merged > 0) {
+                const keys = queryKeys.user(activeUserId);
+                void queryClient.invalidateQueries({ queryKey: keys.cartRoot() });
+                void queryClient.invalidateQueries({ queryKey: keys.checkoutRoot() });
+                void queryClient.invalidateQueries({ queryKey: keys.vouchers() });
+                broadcastSync({ type: "cart-mutated", userId: activeUserId });
+              }
+            })
+            .catch(() => undefined);
+        }
         triggerOrderSuccess();
       } catch (err) {
+        if (!mountedRef.current) return;
         setPlacingOrder(false);
+        if (err instanceof ApiError) {
+          const definiteFailure =
+            err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429 && err.code !== "conflict";
+          if (definiteFailure) attemptKeysRef.current.reset();
+        }
         setOrderError(err instanceof Error ? err.message : "Could not place order.");
       }
     },
-    [api, area, refreshRemoteCart, triggerOrderSuccess],
+    [api, areaName, queryClient, triggerOrderSuccess],
   );
 
   const promptGuestQuickAccount = useCallback(
     (target: PendingOrderTarget) => {
       setOrderError(null);
+      // Do not migrate the guest cart before a guest buy-now order runs; the
+      // order consumes the snapshot and only leftover lines are migrated.
+      suppressGuestCartMigration();
       presentQuickAccount({
+        skipGuestMigration: true,
+        onDismiss: () => clearGuestCartMigrationSuppression(),
         onAuthenticated: () => {
-          void (async () => {
-            let activeUser = userRef.current;
-            if (!activeUser) {
-              try {
-                activeUser = await api.me();
-              } catch {
-                activeUser = null;
-              }
-            }
-            await executeOneClickOrder({
-              target,
-              userName: activeUser?.name,
-              phone: activeUser?.phone,
-            });
-          })();
+          void executeOneClickOrder({ target });
         },
       });
     },
-    [api, presentQuickAccount, executeOneClickOrder],
+    [executeOneClickOrder, presentQuickAccount],
   );
 
   const buyNowProduct = useCallback(
-    (product: Product) => {
-      const target: PendingOrderTarget = { kind: "product", product };
+    (product: Product, options: { variantId?: string; quantity?: number } = {}) => {
+      const variantId =
+        options.variantId ?? (product.hasVariants && product.variants?.length ? product.variants[0].id : undefined);
+      const target: PendingOrderTarget = {
+        kind: "buy-now-product",
+        product,
+        variantId,
+        quantity: Math.max(1, options.quantity ?? 1),
+      };
       if (authenticated && user) {
-        void executeOneClickOrder({
-          target,
-          userName: user.name,
-          phone: user.phone,
-        });
+        void executeOneClickOrder({ target });
       } else {
         promptGuestQuickAccount(target);
       }
     },
-    [authenticated, user, executeOneClickOrder, promptGuestQuickAccount],
+    [authenticated, executeOneClickOrder, promptGuestQuickAccount, user],
   );
 
   const buyNowMiniCart = useCallback(() => {
-    const target: PendingOrderTarget = {
-      kind: "cart",
-      guestSnapshot: authenticated ? [] : readGuestCart(),
-    };
     if (authenticated && user) {
-      void executeOneClickOrder({
-        target,
-        userName: user.name,
-        phone: user.phone,
-      });
-    } else {
-      promptGuestQuickAccount(target);
+      void executeOneClickOrder({ target: { kind: "cart" } });
+      return;
     }
-  }, [authenticated, user, executeOneClickOrder, promptGuestQuickAccount]);
+    const snapshot = readGuestCart();
+    if (snapshot.length === 0) {
+      setOrderError("Your cart is empty.");
+      return;
+    }
+    promptGuestQuickAccount({ kind: "buy-now-guest-cart", guestSnapshot: snapshot });
+  }, [authenticated, executeOneClickOrder, promptGuestQuickAccount, user]);
+
+  const remoteLines: PricedCartLine[] = useMemo(
+    () => (cartQuery.data?.groups ?? []).flatMap((group) => group.items),
+    [cartQuery.data],
+  );
 
   const displayLines: MiniCartDisplayLine[] = useMemo(() => {
     if (authenticated) {
@@ -520,7 +601,7 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
       subtotal: line.unitPrice * line.quantity,
       variantId: line.variantId,
     }));
-  }, [authenticated, remoteLines, guestLines]);
+  }, [authenticated, guestLines, remoteLines]);
 
   const cartCount = useMemo(
     () => displayLines.reduce((sum, item) => sum + item.quantity, 0),
@@ -562,13 +643,13 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
       {children}
 
       {/* STEP 3: Snappy Top-Left Quick View Popup (~80% screen) */}
-      {quickViewProduct && (
+      {quickViewProduct && viewProduct && (
         <div
           className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]"
           onClick={closeQuickView}
           role="dialog"
           aria-modal="true"
-          aria-label={quickViewProduct.name}
+          aria-label={viewProduct.name}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -576,13 +657,13 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
           >
             <div className="relative h-56 w-full shrink-0 bg-surface-muted sm:h-64">
               <SafeImage
-                src={quickViewProduct.images?.[0]}
-                alt={quickViewProduct.name}
+                src={viewProduct.images?.[0]}
+                alt={viewProduct.name}
                 className="h-full w-full object-cover"
               />
-              {discountPercent(quickViewProduct.regularPrice, quickViewProduct.salePrice) > 0 && (
+              {discountPercent(viewProduct.regularPrice, viewProduct.salePrice) > 0 && (
                 <span className="absolute left-3 top-3 rounded-full bg-brand-500 px-3 py-1 text-xs font-extrabold text-white shadow">
-                  -{discountPercent(quickViewProduct.regularPrice, quickViewProduct.salePrice)}%
+                  -{discountPercent(viewProduct.regularPrice, viewProduct.salePrice)}%
                 </span>
               )}
               <button
@@ -599,24 +680,68 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
               {/* Priority 1: Exceptionally large Price font */}
               <div className="flex flex-wrap items-baseline gap-3">
                 <span className="text-3xl font-black tracking-tight text-brand-600 sm:text-4xl">
-                  {formatMoney(effectivePrice(quickViewProduct))}
+                  {formatMoney(viewUnitPrice)}
                 </span>
-                {quickViewProduct.salePrice && quickViewProduct.salePrice < quickViewProduct.regularPrice && (
+                {viewProduct.salePrice && viewProduct.salePrice < viewProduct.regularPrice && (
                   <span className="text-base font-semibold text-ink-faint line-through">
-                    {formatMoney(quickViewProduct.regularPrice)}
+                    {formatMoney(viewProduct.regularPrice)}
+                  </span>
+                )}
+                {viewOutOfStock && (
+                  <span className="rounded-full bg-surface-muted px-2.5 py-0.5 text-xs font-bold text-danger">
+                    {t("outOfStock")}
                   </span>
                 )}
               </div>
 
               {/* Priority 2: Product Name */}
               <h2 className="text-lg font-extrabold leading-snug text-ink sm:text-xl">
-                {quickViewProduct.name}
+                {viewProduct.name}
               </h2>
 
+              {quickViewDetailQuery.isFetching && (
+                <p className="text-[11px] font-medium text-ink-faint" role="status">
+                  Checking latest price &amp; availability…
+                </p>
+              )}
+
+              {viewProduct.hasVariants && variantAttributeNames.length > 0 && (
+                <div className="flex flex-col gap-2 rounded-2xl border border-line bg-surface-muted px-3.5 py-2.5">
+                  {variantAttributeNames.map((name) => (
+                    <div key={name}>
+                      <p className="mb-1 text-xs font-semibold text-ink">
+                        {name}: <span className="font-normal text-ink-muted">{variantSelection[name] ?? "Choose"}</span>
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[...new Set((viewProduct.variants ?? []).map((v) => v.attributes?.[name]).filter(Boolean))].map(
+                          (value) => (
+                            <button
+                              key={value}
+                              type="button"
+                              onClick={() => {
+                                setOrderError(null);
+                                selectVariantAttribute(name, value as string);
+                              }}
+                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                                variantSelection[name] === value
+                                  ? "border-brand-500 bg-brand-50 text-brand-700"
+                                  : "border-line bg-surface text-ink hover:border-brand-300"
+                              }`}
+                            >
+                              {value}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {/* Priority 3: Dynamic Product Description */}
-              {quickViewProduct.description?.trim() && (
+              {viewProduct.description?.trim() && (
                 <div className="mt-1 max-h-24 overflow-y-auto rounded-2xl border border-line bg-surface-muted px-3.5 py-2.5 text-xs leading-relaxed text-ink-muted">
-                  <p className="whitespace-pre-line">{quickViewProduct.description.trim()}</p>
+                  <p className="whitespace-pre-line">{viewProduct.description.trim()}</p>
                 </div>
               )}
 
@@ -627,20 +752,32 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
             <div className="flex items-center justify-end gap-2.5 border-t border-line bg-surface px-4 py-3.5">
               <button
                 type="button"
-                disabled={placingOrder}
-                onClick={() => void addProductToCart(quickViewProduct)}
+                disabled={placingOrder || viewOutOfStock || !variantReady}
+                onClick={() => {
+                  if (!variantReady) {
+                    setOrderError("Please choose all options first.");
+                    return;
+                  }
+                  void addProductToCart(viewProduct, { variantId: selectedVariant?.id, quantity: 1 });
+                }}
                 className={`flex-1 rounded-full border px-5 py-3 text-sm font-bold transition disabled:opacity-50 sm:flex-none sm:px-6 ${
-                  justAddedId === quickViewProduct.id
+                  justAddedId === viewProduct.id
                     ? "border-brand-500 bg-brand-50 text-brand-700"
                     : "border-line bg-surface-muted text-ink hover:border-ink/30 hover:bg-line/50"
                 }`}
               >
-                {justAddedId === quickViewProduct.id ? `✓ ${t("addedToCart")}` : t("addToCart")}
+                {justAddedId === viewProduct.id ? `✓ ${t("addedToCart")}` : t("addToCart")}
               </button>
               <button
                 type="button"
-                disabled={placingOrder}
-                onClick={() => buyNowProduct(quickViewProduct)}
+                disabled={placingOrder || viewOutOfStock || !variantReady}
+                onClick={() => {
+                  if (!variantReady) {
+                    setOrderError("Please choose all options first.");
+                    return;
+                  }
+                  buyNowProduct(viewProduct, { variantId: selectedVariant?.id, quantity: 1 });
+                }}
                 className="flex-1 rounded-full bg-ink px-6 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-ink/90 disabled:opacity-50 sm:flex-none"
               >
                 {t("buyNow")}
@@ -674,6 +811,12 @@ export function QuickCommerceProvider({ children }: { children: ReactNode }) {
                 ✕
               </button>
             </div>
+
+            {authenticated && cartQuery.isFetching && !cartQuery.data && (
+              <p className="mb-2 text-[11px] font-medium text-ink-faint" role="status">
+                Loading your cart…
+              </p>
+            )}
 
             {displayLines.length === 0 ? (
               <div className="py-10 text-center">

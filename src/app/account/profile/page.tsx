@@ -5,6 +5,7 @@ import { Alert, Button, Field, Input } from "@/components/ui";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { broadcastSync } from "@/lib/queries/sync";
 
 export default function ProfilePage() {
   const api = getBrowserApi();
@@ -22,6 +23,8 @@ export default function ProfilePage() {
     try {
       const result = await api.updateProfile({ name: profile.name.trim(), email: profile.email.trim(), phone: profile.phone.trim() });
       setUser(result.user);
+      setProfile({ name: result.user.name ?? "", email: result.user.email ?? "", phone: result.user.phone ?? "" });
+      if (result.user.id) broadcastSync({ type: "account-changed", userId: result.user.id });
       setProfileState({ success: "Profile updated." });
     } catch (err) {
       setProfileState({ error: err instanceof ApiError ? err.message : "Could not update your profile." });

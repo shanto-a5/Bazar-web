@@ -1,18 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import Link from "next/link";
 import { SafeImage } from "@/components/safe-image";
 import { Badge, EmptyState, Spinner } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { formatDate, formatDateTime, formatMoney } from "@/lib/format";
 import { orderStatusLabel, orderStatusTone, paymentMethodLabel, paymentStatusLabel } from "@/lib/labels";
-import type { OrderDetailDto } from "@/lib/types";
+import { useOrderDetailQuery } from "@/lib/queries/orders";
+import { useAuthUserId } from "@/lib/queries/use-auth";
 
 export function OrderDetail({ id, placed }: { id: string; placed: boolean }) {
-  const api = getBrowserApi();
-  const [data, setData] = useState<OrderDetailDto | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const userId = useAuthUserId();
+  const detailQuery = useOrderDetailQuery(userId, id);
+  const data = detailQuery.data ?? null;
 
   useEffect(() => {
     if (!placed) return;
@@ -20,18 +20,19 @@ export function OrderDetail({ id, placed }: { id: string; placed: boolean }) {
     return () => document.body.classList.remove("order-confirmation-mode");
   }, [placed]);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .order(id)
-      .then((result) => active && setData(result))
-      .catch(() => active && setError("We could not find this order."));
-    return () => {
-      active = false;
-    };
-  }, [api, id]);
-
-  if (error) return <EmptyState title="Order not found" description={error} action={<Link href="/account/orders" className="text-sm font-semibold text-brand-600 hover:underline">Back to orders</Link>} />;
+  if (detailQuery.isError && !data) {
+    return (
+      <EmptyState
+        title="Order not found"
+        description="We could not find this order."
+        action={
+          <Link href="/account/orders" className="text-sm font-semibold text-brand-600 hover:underline">
+            Back to orders
+          </Link>
+        }
+      />
+    );
+  }
   if (!data) {
     return (
       <div className="flex justify-center py-20">
@@ -105,6 +106,11 @@ export function OrderDetail({ id, placed }: { id: string; placed: boolean }) {
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           <h1 className="break-all text-xl font-bold text-ink sm:text-2xl">Order #{order.orderCode}</h1>
           <Badge tone={orderStatusTone(order.status)}>{orderStatusLabel(order.status)}</Badge>
+          {detailQuery.isFetching && (
+            <span className="text-xs font-medium text-ink-faint" role="status">
+              Updating…
+            </span>
+          )}
         </div>
         <p className="text-base text-ink-muted sm:text-sm">Placed {formatDate(order.placedAt)}</p>
       </div>

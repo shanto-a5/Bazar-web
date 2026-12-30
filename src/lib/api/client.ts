@@ -5,13 +5,17 @@
  * error shape, authentication, timeouts and request ids. Everything above this
  * layer deals in domain values and `ApiError`s.
  *
- * Two behaviours are deliberate and load-bearing:
+ * Deliberate behaviours:
  *
  *   1. Every response is validated against the envelope before it is handed on,
  *      so a proxy error page or an HTML body becomes a typed error rather than an
  *      undefined access three frames later.
- *   2. There is no retry on a request that may have been applied, and there is no
- *      fallback to another source. A failure is reported; it is never hidden.
+ *   2. The transport never retries. Safe GET retries are decided by the query
+ *      layer (TanStack Query) so mutations are never replayed implicitly.
+ *   3. Browser caching is owned by the query layer: browser requests are sent
+ *      with `cache: "no-store"` so the HTTP cache cannot become a second, hidden
+ *      cache layer. Server-side public reads opt in to Next.js' data cache via
+ *      `cache: "force-cache"` + `next.revalidate` / `next.tags`.
  */
 import { apiBaseUrl, requestTimeoutMs } from "@/lib/config";
 
@@ -26,6 +30,7 @@ export type ApiErrorCode =
   | "internal_error"
   | "network_error"
   | "timeout"
+  | "aborted"
   | "malformed_response";
 
 export class ApiError extends Error {
@@ -58,13 +63,21 @@ export class ApiError extends Error {
     return this.status === 401;
   }
 
+  get isAborted(): boolean {
+    return this.code === "aborted";
+  }
+
+  /**
+   * Transient transport/server failures that are safe to retry for idempotent
+   * reads. Authentication, authorisation, validation, business-rule and other
+   * 4xx responses are never retryable. `aborted` is a deliberate cancellation.
+   */
   get isRetryable(): boolean {
-    return (
-      this.code === "network_error" ||
-      this.code === "timeout" ||
-      this.status === 503 ||
-      this.status === 429
-    );
+    if (this.code === "aborted") return false;
+    if (this.code === "network_error" || this.code === "timeout") return true;
+    if (this.status === 408 || this.status === 429) return true;
+    if (this.status >= 500 && this.status !== 501) return true;
+    return false;
   }
 }
 
@@ -79,14 +92,22 @@ export interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   query?: Record<string, string | number | boolean | undefined | null>;
+  headers?: Record<string, string>;
   /** When false the Authorization header is omitted (used by register/login). */
   authenticated?: boolean;
   signal?: AbortSignal;
-  /** Next.js server fetch revalidation (seconds). Ignored in the browser. */
+  /**
+   * Next.js server fetch cache mode. Only honoured on the server; the browser
+   * always sends `no-store` so TanStack Query stays the single browser cache.
+   */
+  cache?: "force-cache" | "no-store" | "default";
+  /** Next.js server fetch revalidation lifetime (seconds). Ignored in the browser. */
   revalidate?: number | false;
+  /** Next.js server fetch cache tags. Ignored in the browser. */
+  tags?: string[];
 }
 
-type NextFetchInit = RequestInit & { next?: { revalidate?: number | false } };
+type NextFetchInit = RequestInit & { next?: { revalidate?: number | false; tags?: string[] } };
 
 function buildQuery(query: RequestOptions["query"]): string {
   if (!query) return "";
@@ -121,24 +142,41 @@ export class ApiClient {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, requestTimeoutMs);
+    const onExternalAbort = () => controller.abort();
     if (options.signal) {
       if (options.signal.aborted) controller.abort();
-      else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+      else options.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    const headers: Record<string, string> = { accept: "application/json" };
+    const headers: Record<string, string> = { accept: "application/json", ...(options.headers ?? {}) };
     if (options.body !== undefined) headers["content-type"] = "application/json";
     const usedBearer = options.authenticated !== false && this.token !== null;
     if (usedBearer && this.token) headers.authorization = `Bearer ${this.token}`;
 
+    const isServer = typeof window === "undefined";
     const init: NextFetchInit = {
       method: options.method ?? "GET",
       headers,
       signal: controller.signal,
     };
     if (options.body !== undefined) init.body = JSON.stringify(options.body);
-    if (options.revalidate !== undefined) init.next = { revalidate: options.revalidate };
+    if (isServer) {
+      if (options.cache) init.cache = options.cache;
+      else if (options.revalidate !== undefined) init.cache = "force-cache";
+      if (options.revalidate !== undefined || options.tags?.length) {
+        init.next = {
+          ...(options.revalidate !== undefined ? { revalidate: options.revalidate } : {}),
+          ...(options.tags?.length ? { tags: options.tags } : {}),
+        };
+      }
+    } else {
+      init.cache = "no-store";
+    }
 
     let response: Response;
     let body = "";
@@ -146,15 +184,14 @@ export class ApiClient {
       response = await fetch(`${this.root}${path}${buildQuery(options.query)}`, init);
       body = await response.text();
     } catch (err) {
-      clearTimeout(timeout);
-      // AbortController fired → genuine timeout; any other throw is a network
-      // error (including a browser CORS block, which surfaces as a TypeError).
-      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      // Caller-initiated abort (navigation / newer query / unmount) is not a
+      // failure and must not be reported or retried as a timeout.
+      if (options.signal?.aborted && !timedOut) {
+        throw new ApiError("The request was cancelled.", { code: "aborted" });
+      }
+      const isAbort = timedOut || (err instanceof DOMException && err.name === "AbortError");
       if (isAbort) {
-        throw new ApiError(
-          `The Bazar API did not respond in time. Please try again.`,
-          { code: "timeout" },
-        );
+        throw new ApiError(`The Bazar API did not respond in time. Please try again.`, { code: "timeout" });
       }
       throw new ApiError(
         `Could not reach the Bazar API. Check your connection or try again later.`,
@@ -162,6 +199,7 @@ export class ApiClient {
       );
     } finally {
       clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", onExternalAbort);
     }
 
     const requestId = response.headers.get("x-request-id") ?? undefined;

@@ -1,35 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { SafeImage } from "@/components/safe-image";
 import { Button, EmptyState, Spinner, Stars } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
-import type { Store } from "@/lib/types";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useFollowMutations, useFollowsQuery } from "@/lib/queries/account";
 
 export default function FollowingPage() {
-  const api = getBrowserApi();
-  const [stores, setStores] = useState<Store[] | null>(null);
+  const userId = useAuthUserId();
+  const followsQuery = useFollowsQuery(userId);
+  const mutations = useFollowMutations(userId);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .followedStores()
-      .then((result) => active && setStores(result.stores))
-      .catch(() => active && setError("Could not load followed stores."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
+  const stores = followsQuery.data?.stores ?? null;
 
   async function unfollow(storeId: string) {
     setBusyId(storeId);
     setError(null);
     try {
-      await api.unfollowStore(storeId);
-      setStores((prev) => (prev ? prev.filter((store) => store.id !== storeId) : prev));
+      await mutations.unfollow.mutateAsync(storeId);
     } catch {
       setError("Could not unfollow the store.");
     } finally {
@@ -37,7 +28,19 @@ export default function FollowingPage() {
     }
   }
 
-  if (error && !stores) return <EmptyState title="Something went wrong" description={error} />;
+  if (followsQuery.isError && !stores) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load followed stores."
+        action={
+          <Button variant="outline" size="sm" onClick={() => void followsQuery.refetch()}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
   if (!stores) {
     return (
       <div className="flex justify-center py-20">
@@ -50,6 +53,9 @@ export default function FollowingPage() {
     <div className="flex flex-col gap-5">
       <h1 className="text-2xl font-bold text-ink">Followed stores</h1>
       {error && <p className="text-sm text-danger">{error}</p>}
+      {followsQuery.isFetching && stores.length > 0 && (
+        <p className="text-xs text-ink-faint" role="status">Refreshing…</p>
+      )}
       {stores.length === 0 ? (
         <EmptyState
           title="You are not following any stores"

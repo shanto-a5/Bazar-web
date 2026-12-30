@@ -8,6 +8,8 @@ import { LanguageProvider } from "@/components/language-provider";
 import { QuickAccountProvider } from "@/components/quick-account";
 import { QuickCommerceProvider } from "@/components/quick-commerce";
 import { SessionProvider } from "@/components/session-provider";
+import { QueryProvider } from "@/components/query-provider";
+import { SyncBridge } from "@/components/sync-bridge";
 import { PushMessageBridge } from "@/components/push-message-bridge";
 import { AnalyticsTracker } from "@/components/analytics-tracker";
 import { siteDescription, siteName, siteUrl } from "@/lib/config";
@@ -54,21 +56,24 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           Skip to content
         </a>
         <LanguageProvider>
-          <SessionProvider>
-            <AnalyticsTracker />
-            <PushMessageBridge />
-            <AreaProvider>
-              <QuickAccountProvider>
-                <QuickCommerceProvider>
-                  <Header />
-                  <main id="main" className="flex-1">
-                    {children}
-                  </main>
-                  <Footer />
-                </QuickCommerceProvider>
-              </QuickAccountProvider>
-            </AreaProvider>
-          </SessionProvider>
+          <QueryProvider>
+            <SessionProvider>
+              <AnalyticsTracker />
+              <PushMessageBridge />
+              <SyncBridge />
+              <AreaProvider>
+                <QuickAccountProvider>
+                  <QuickCommerceProvider>
+                    <Header />
+                    <main id="main" className="flex-1">
+                      {children}
+                    </main>
+                    <Footer />
+                  </QuickCommerceProvider>
+                </QuickAccountProvider>
+              </AreaProvider>
+            </SessionProvider>
+          </QueryProvider>
         </LanguageProvider>
       </body>
     </html>

@@ -7,6 +7,7 @@ import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
 import { getCachedLocation, parseCoordinates, prefetchLocation, resolveMapsCoordinates } from "@/lib/geocode";
+import { migrateGuestCart } from "@/lib/guest-cart";
 
 /**
  * Frictionless guest ordering (phone-only "quick account", M14).
@@ -27,6 +28,12 @@ export interface QuickAccountRequest {
   onAuthenticated?: () => void;
   /** Runs when the visitor closes the prompt without creating an account. */
   onDismiss?: () => void;
+  /**
+   * When true the guest cart is NOT migrated during account creation; the
+   * caller (buy-now flow) consumes the guest snapshot itself and migrates only
+   * leftover lines after the order completes.
+   */
+  skipGuestMigration?: boolean;
 }
 
 interface QuickAccountContextValue {
@@ -72,7 +79,13 @@ function isSaveableAddress(suggestion: {
  * any captured address saved); when it is omitted the caller relies on the
  * session flipping to authenticated and re-rendering.
  */
-export function QuickAccountForm({ onSuccess }: { onSuccess?: () => void }) {
+export function QuickAccountForm({
+  onSuccess,
+  skipGuestMigration = false,
+}: {
+  onSuccess?: () => void;
+  skipGuestMigration?: boolean;
+}) {
   const { quickAccount } = useSession();
   const { t } = useLanguage();
   const phoneId = useId();
@@ -152,6 +165,11 @@ export function QuickAccountForm({ onSuccess }: { onSuccess?: () => void }) {
               : {}),
           })
           .catch(() => undefined);
+      }
+      if (!skipGuestMigration) {
+        // Move guest-cart lines into the new account's server cart (ids,
+        // variants and quantities only) before continuing the purchase.
+        await migrateGuestCart(getBrowserApi(), user.id).catch(() => undefined);
       }
       onSuccess?.();
     } catch (error) {
@@ -258,9 +276,11 @@ export function QuickAccountForm({ onSuccess }: { onSuccess?: () => void }) {
 function QuickAccountDialog({
   onClose,
   onAuthenticated,
+  skipGuestMigration,
 }: {
   onClose: () => void;
   onAuthenticated: () => void;
+  skipGuestMigration?: boolean;
 }) {
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -293,7 +313,7 @@ function QuickAccountDialog({
         >
           ✕
         </button>
-        <QuickAccountForm onSuccess={onAuthenticated} />
+        <QuickAccountForm onSuccess={onAuthenticated} skipGuestMigration={skipGuestMigration} />
       </div>
     </div>
   );
@@ -316,6 +336,7 @@ export function QuickAccountProvider({ children }: { children: React.ReactNode }
       {children}
       {request && (
         <QuickAccountDialog
+          skipGuestMigration={request.skipGuestMigration}
           onClose={() => {
             const after = request.onDismiss;
             setRequest(null);

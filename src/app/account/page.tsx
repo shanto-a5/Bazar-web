@@ -1,54 +1,35 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ProductGrid } from "@/components/product-card";
 import { useSession } from "@/components/session-provider";
-import { getBrowserApi } from "@/lib/api/bazar-api";
-import type { WishlistItemDto } from "@/lib/types";
+import { useAddressesQuery, useRecentlyViewedQuery, useWishlistQuery } from "@/lib/queries/account";
+import { useUnreadCountQuery } from "@/lib/queries/notifications";
+import { useOrdersQuery } from "@/lib/queries/orders";
+import { useAuthUserId } from "@/lib/queries/use-auth";
 
 export default function AccountOverviewPage() {
-  const api = getBrowserApi();
   const { user } = useSession();
-  const [counts, setCounts] = useState({ orders: 0, wishlist: 0, addresses: 0, unread: 0 });
-  const [recent, setRecentlyViewed] = useState<WishlistItemDto[]>([]);
-  const [ready, setReady] = useState(false);
+  const userId = useAuthUserId();
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      const [orders, wishlist, addresses, notifications, recent] = await Promise.allSettled([
-        api.orders(),
-        api.wishlist(),
-        api.addresses(),
-        api.unreadNotificationCount(),
-        api.recentlyViewed(8),
-      ]);
-      if (!active) return;
-      setReady(true);
-      setCounts({
-        orders: orders.status === "fulfilled" ? orders.value.orders.length : 0,
-        wishlist: wishlist.status === "fulfilled" ? wishlist.value.items.length : 0,
-        addresses: addresses.status === "fulfilled" ? addresses.value.addresses.length : 0,
-        unread: notifications.status === "fulfilled" ? notifications.value.unreadCount : 0,
-      });
-      if (recent.status === "fulfilled") setRecentlyViewed(recent.value.items);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api]);
+  const ordersQuery = useOrdersQuery(userId);
+  const wishlistQuery = useWishlistQuery(userId);
+  const addressesQuery = useAddressesQuery(userId);
+  const unreadQuery = useUnreadCountQuery(userId);
+  const recentQuery = useRecentlyViewedQuery(userId, 8);
 
-  useEffect(() => {
-    const sync = (event: Event) => {
-      const detail = (event as CustomEvent<{ unreadCount: number }>).detail;
-      if (typeof detail?.unreadCount === "number") setCounts((current) => ({ ...current, unread: detail.unreadCount }));
-    };
-    window.addEventListener("bazar:notification-sync", sync);
-    return () => window.removeEventListener("bazar:notification-sync", sync);
-  }, []);
-
-  const recentProducts = recent.map((item) => item.product).filter(Boolean);
+  const ready =
+    !ordersQuery.isPending &&
+    !wishlistQuery.isPending &&
+    !addressesQuery.isPending &&
+    !unreadQuery.isPending;
+  const counts = {
+    orders: ordersQuery.data?.orders.length ?? 0,
+    wishlist: wishlistQuery.data?.items.length ?? 0,
+    addresses: addressesQuery.data?.addresses.length ?? 0,
+    unread: unreadQuery.data?.unreadCount ?? 0,
+  };
+  const recentProducts = (recentQuery.data?.items ?? []).map((item) => item.product).filter(Boolean);
 
   return (
     <div className="flex flex-col gap-6">

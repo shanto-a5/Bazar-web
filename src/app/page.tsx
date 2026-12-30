@@ -1,6 +1,4 @@
 import type { Metadata } from "next";
-import { BazarApi } from "@/lib/api/bazar-api";
-import { createServerClient } from "@/lib/api/client";
 import { siteDescription } from "@/lib/config";
 import { HomeAreaShopping } from "@/components/home-area-shopping";
 
@@ -10,15 +8,12 @@ export const metadata: Metadata = {
   alternates: { canonical: "/" },
 };
 
-export default async function HomePage() {
-  const api = new BazarApi(createServerClient());
-  const productsResult = await api
-    .products({ page: 1, pageSize: 24 })
-    .catch(() => ({ items: [] }));
-
+export default function HomePage() {
+  // The product feed is area-aware and query-cached on the client; the old
+  // server fetch (no area, never used for the selected area) was wasted work.
   return (
     <section className="container-page py-6">
-      <HomeAreaShopping initialProducts={productsResult.items} />
+      <HomeAreaShopping />
     </section>
   );
 }

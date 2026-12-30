@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { FollowButton } from "@/components/follow-button";
@@ -13,10 +14,12 @@ type Params = Promise<{ id: string }>;
 type SearchParams = Promise<{ page?: string }>;
 const PAGE_SIZE = 20;
 
-async function loadStore(id: string) {
+const loadStore = cache(async (id: string) => {
   const api = new BazarApi(createServerClient());
-  return api.store(id).catch(() => null);
-}
+  // Products are paged separately below, so avoid embedding the store's full
+  // product list in the store payload.
+  return api.store(id, { includeProducts: false }).catch(() => null);
+});
 
 export async function generateMetadata({ params }: { params: Params }): Promise<Metadata> {
   const { id } = await params;

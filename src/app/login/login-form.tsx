@@ -7,6 +7,7 @@ import { Alert, Button, Field, Input } from "@/components/ui";
 import { useSession } from "@/components/session-provider";
 import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { migrateGuestCart } from "@/lib/guest-cart";
 
 export function LoginForm({ next }: { next: string }) {
   const router = useRouter();
@@ -23,6 +24,7 @@ export function LoginForm({ next }: { next: string }) {
     try {
       const result = await getBrowserApi().login({ email: email.trim(), password });
       adoptSession(result);
+      await migrateGuestCart(getBrowserApi(), result.user.id).catch(() => undefined);
       router.push(next);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Sign in failed. Please try again.");

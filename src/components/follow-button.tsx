@@ -1,49 +1,32 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui";
 import { useSession } from "@/components/session-provider";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { useFollowMutations, useFollowStateQuery } from "@/lib/queries/account";
+import { useAuthUserId } from "@/lib/queries/use-auth";
 
 export function FollowButton({ storeId }: { storeId: string }) {
   const router = useRouter();
   const { status } = useSession();
-  const api = getBrowserApi();
-  const [followState, setFollowState] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (status !== "authenticated") return;
-    let cancelled = false;
-    api
-      .followState(storeId)
-      .then((state) => {
-        if (!cancelled) setFollowState(state.following);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [api, status, storeId]);
-
-  const following = status === "authenticated" && followState;
+  const userId = useAuthUserId();
+  const stateQuery = useFollowStateQuery(userId, storeId);
+  const mutations = useFollowMutations(userId, storeId);
+  const following = status === "authenticated" && Boolean(stateQuery.data?.following);
+  const busy = mutations.follow.isPending || mutations.unfollow.isPending;
 
   async function toggle() {
-    if (status !== "authenticated") {
+    if (status !== "authenticated" || !userId) {
       router.push(`/login?next=${encodeURIComponent(`/store/${storeId}`)}`);
       return;
     }
-    setBusy(true);
     try {
-      if (following) await api.unfollowStore(storeId);
-      else await api.followStore(storeId);
-      setFollowState(!following);
+      if (following) await mutations.unfollow.mutateAsync(storeId);
+      else await mutations.follow.mutateAsync(storeId);
     } catch (err) {
       if (err instanceof ApiError) return;
-    } finally {
-      setBusy(false);
+      throw err;
     }
   }
 

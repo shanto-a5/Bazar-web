@@ -6,20 +6,24 @@ import { useRouter } from "next/navigation";
 import { Alert, Badge, Button, Field, Input, Spinner, Textarea, cn } from "@/components/ui";
 import { useSession } from "@/components/session-provider";
 import { SafeImage } from "@/components/safe-image";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
 import { formatMoney } from "@/lib/format";
 import { detectAddress } from "@/lib/geocode";
 import { flushAnalytics, trackEvent } from "@/lib/analytics";
-import type {
-  AddressDto,
-  AddressInput,
-  CheckoutPreview,
-  DeliveryMethodId,
-  EligibleVoucherQuoteDto,
-  PaymentMethod,
-  PricedCart,
-} from "@/lib/types";
+import { OrderAttemptKeys, orderAttemptFingerprint } from "@/lib/idempotency";
+import { useAddressMutations, useAddressesQuery } from "@/lib/queries/account";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useCartQuery } from "@/lib/queries/cart";
+import {
+  useCheckoutPreviewQuery,
+  useCreateOrderMutation,
+  useEligibleVouchersQuery,
+} from "@/lib/queries/checkout";
+import { usePaymentMethodsQuery } from "@/lib/queries/catalog";
+import { CHECKOUT_PREVIEW_DEBOUNCE_MS } from "@/lib/queries/policies";
+import { useDebouncedValue } from "@/lib/queries/use-debounced-value";
+import { useOnlineStatus } from "@/lib/queries/use-online";
+import type { AddressDto, AddressInput, DeliveryMethodId, PaymentMethod } from "@/lib/types";
 
 const emptyForm = (name: string, phone: string): AddressInput => ({
   label: "Home",
@@ -99,15 +103,22 @@ function UnavailablePaymentModal({ onClose }: { onClose: () => void }) {
 
 export function CheckoutView() {
   const router = useRouter();
-  const api = getBrowserApi();
   const { user } = useSession();
+  const userId = useAuthUserId();
+  const online = useOnlineStatus();
 
-  const [cart, setCart] = useState<PricedCart | null>(null);
-  const [addresses, setAddresses] = useState<AddressDto[]>([]);
-  const [payments, setPayments] = useState<{ id: string; label: string }[]>([]);
-  const [paymentNote, setPaymentNote] = useState("");
-  const [vouchers, setVouchers] = useState<EligibleVoucherQuoteDto[]>([]);
-  const [preview, setPreview] = useState<CheckoutPreview | null>(null);
+  const cartQuery = useCartQuery(userId);
+  const addressesQuery = useAddressesQuery(userId);
+  const paymentQuery = usePaymentMethodsQuery();
+  const vouchersQuery = useEligibleVouchersQuery(userId);
+  const addressMutations = useAddressMutations(userId);
+  const createOrder = useCreateOrderMutation(userId);
+
+  const cart = cartQuery.data ?? null;
+  const addresses = useMemo(() => addressesQuery.data?.addresses ?? [], [addressesQuery.data]);
+  const payments = paymentQuery.data?.methods ?? [];
+  const paymentNote = paymentQuery.data?.note ?? "";
+  const vouchers = vouchersQuery.data?.quotes ?? [];
 
   const [useForm, setUseForm] = useState(false);
   const [selectedAddressId, setSelectedAddressId] = useState<string>("");
@@ -118,17 +129,69 @@ export function CheckoutView() {
   const [voucherCode, setVoucherCode] = useState<string | undefined>(undefined);
   const [showUnavailablePaymentModal, setShowUnavailablePaymentModal] = useState(false);
 
-  const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [locationNote, setLocationNote] = useState<string | null>(null);
 
-  // Checkout funnel: one "checkout_initiated" event per visit to the checkout page
-  // once the cart is known to contain at least one line.
+  const attemptKeysRef = useRef(new OrderAttemptKeys());
+  const reconcileRef = useRef<string | null>(null);
+  const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current);
+    };
+  }, []);
+
+  // The default address is derived while the shopper has not picked one yet,
+  // so the address book is usable on the very first render without an effect.
+  const defaultAddressId = useMemo(
+    () => (addresses.find((address) => address.isDefault) ?? addresses[0])?.id ?? "",
+    [addresses],
+  );
+  const activeSelectedAddressId = selectedAddressId || defaultAddressId;
+  const showAddressForm = useForm || addresses.length === 0;
+
+  // Cart fingerprint: changes whenever a line/quantity/selection or cart data version changes.
+  const cartStamp = useMemo(() => {
+    if (!cartQuery.data) return "none";
+    const lines = cartQuery.data.items
+      .map((line) => `${line.id}:${line.quantity}:${line.selected ? 1 : 0}`)
+      .sort()
+      .join(",");
+    return `${cartQuery.dataUpdatedAt}:${lines}`;
+  }, [cartQuery.data, cartQuery.dataUpdatedAt]);
+
+  const debouncedDelivery = useDebouncedValue(deliveryMethod, CHECKOUT_PREVIEW_DEBOUNCE_MS);
+  const debouncedVoucher = useDebouncedValue(voucherCode, CHECKOUT_PREVIEW_DEBOUNCE_MS);
+  const hasSelectedLines = Boolean(cart && cart.items.some((line) => line.selected));
+  const previewQuery = useCheckoutPreviewQuery(
+    userId,
+    { deliveryMethod: debouncedDelivery, voucherCode: debouncedVoucher, cartStamp },
+    { enabled: hasSelectedLines },
+  );
+
+  const inputsSettled =
+    debouncedDelivery === deliveryMethod && (debouncedVoucher ?? "") === (voucherCode ?? "");
+  // Placement is only allowed when the server-verified preview matches the
+  // exact current inputs + cart state and is not refreshing or failed.
+  const verified =
+    previewQuery.isSuccess &&
+    !previewQuery.isFetching &&
+    !previewQuery.isPlaceholderData &&
+    !previewQuery.isError &&
+    inputsSettled &&
+    Boolean(previewQuery.data);
+  const previewFailed = previewQuery.isError && inputsSettled && hasSelectedLines;
+
   const checkoutTracked = useRef(false);
   useEffect(() => {
-    if (checkoutTracked.current || !ready || !cart || cart.items.length === 0) return;
+    if (checkoutTracked.current || !cart || cart.items.length === 0) return;
     checkoutTracked.current = true;
     trackEvent("checkout_initiated", {
       metadata: {
@@ -137,68 +200,14 @@ export function CheckoutView() {
         total: cart.grandTotal,
       },
     });
-  }, [ready, cart]);
-
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      const [cartResult, addressResult, paymentResult, voucherResult] = await Promise.allSettled([
-        api.cart(),
-        api.addresses(),
-        api.paymentMethods(),
-        api.eligibleVouchers(),
-      ]);
-      if (!active) return;
-
-      if (cartResult.status === "fulfilled") setCart(cartResult.value);
-      if (addressResult.status === "fulfilled") {
-        const list = addressResult.value.addresses;
-        setAddresses(list);
-        const preferred = list.find((address) => address.isDefault) ?? list[0];
-        if (preferred) {
-          setSelectedAddressId(preferred.id);
-          setUseForm(false);
-        } else {
-          setUseForm(true);
-        }
-      } else {
-        setUseForm(true);
-      }
-      if (paymentResult.status === "fulfilled") {
-        setPayments(paymentResult.value.methods);
-        setPaymentNote(paymentResult.value.note);
-        setPaymentMethod("cod");
-      }
-      if (voucherResult.status === "fulfilled") setVouchers(voucherResult.value.quotes);
-      setReady(true);
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api]);
-
-  useEffect(() => {
-    if (!ready) return;
-    let cancelled = false;
-    api
-      .checkoutPreview({ deliveryMethod, voucherCode })
-      .then((next) => {
-        if (!cancelled) setPreview(next);
-      })
-      .catch(() => {
-        /* preview is advisory; the order endpoint recomputes totals */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, ready, deliveryMethod, voucherCode]);
+  }, [cart]);
 
   const selectedAddress = useMemo(
-    () => addresses.find((address) => address.id === selectedAddressId) ?? null,
-    [addresses, selectedAddressId],
+    () => addresses.find((address) => address.id === activeSelectedAddressId) ?? null,
+    [addresses, activeSelectedAddressId],
   );
 
-  const effectiveAddress: AddressInput | null = useForm
+  const effectiveAddress: AddressInput | null = showAddressForm
     ? form
     : selectedAddress
       ? toInput(selectedAddress)
@@ -234,10 +243,21 @@ export function CheckoutView() {
     }
   }
 
-  async function placeOrder() {
-    setError(null);
+  async function submitOrder(options: { reconcile?: boolean } = {}) {
     if (!effectiveAddress) {
       setError("Please choose or add a delivery address.");
+      return;
+    }
+    if (!verified) {
+      setError(
+        previewFailed
+          ? "We could not verify your order totals. Please retry the calculation first."
+          : "Please wait until your order totals are verified.",
+      );
+      return;
+    }
+    if (!online) {
+      setError("You're offline. Reconnect to place your order.");
       return;
     }
     const hasValidCoordinates =
@@ -254,22 +274,43 @@ export function CheckoutView() {
       !effectiveAddress.phone.trim() ||
       (!hasValidCoordinates && (!effectiveAddress.division.trim() || !effectiveAddress.district.trim()))
     ) {
-      setError(hasValidCoordinates
-        ? "Please enter the recipient name and phone number."
-        : "Please enter the recipient, phone, division, and district, or provide valid coordinates.");
+      setError(
+        hasValidCoordinates
+          ? "Please enter the recipient name and phone number."
+          : "Please enter the recipient, phone, division, and district, or provide valid coordinates.",
+      );
       return;
     }
-    setBusy(true);
+
+    const fingerprint = orderAttemptFingerprint({
+      address: effectiveAddress,
+      paymentMethod,
+      deliveryMethod,
+      voucherCode: voucherCode ?? null,
+      cartStamp,
+    });
+    const { key } = attemptKeysRef.current.keyFor(fingerprint);
+
+    setError(null);
+    if (!options.reconcile) setBusy(true);
+
     try {
-      if (useForm) {
-        api.createAddress(effectiveAddress).catch(() => undefined);
+      if (showAddressForm && !options.reconcile) {
+        // Persist the address before ordering so it is available immediately in
+        // the address book and the confirmation screen; a failed save never
+        // blocks the order because the order carries the address itself.
+        await addressMutations.create.mutateAsync(effectiveAddress).catch(() => undefined);
       }
-      const receipt = await api.createOrder({
+      const receipt = await createOrder.mutateAsync({
         address: effectiveAddress,
         paymentMethod,
         deliveryMethod,
         voucherCode,
+        idempotencyKey: key,
       });
+      attemptKeysRef.current.reset();
+      reconcileRef.current = null;
+      setReconciling(false);
       trackEvent("order_placed", {
         orderId: receipt.order.id,
         metadata: {
@@ -281,12 +322,44 @@ export function CheckoutView() {
       flushAnalytics();
       router.push(`/account/orders/${receipt.order.id}?placed=1`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not place your order. Please try again.");
+      if (!aliveRef.current) return;
+      const apiError = err instanceof ApiError ? err : null;
+      const definiteFailure =
+        apiError !== null &&
+        apiError.status >= 400 &&
+        apiError.status < 500 &&
+        apiError.status !== 408 &&
+        apiError.status !== 409 &&
+        apiError.status !== 429;
+      if (definiteFailure) {
+        attemptKeysRef.current.reset();
+        reconcileRef.current = null;
+        setBusy(false);
+        setReconciling(false);
+        setError(apiError?.message ?? "Could not place your order. Please try again.");
+        return;
+      }
+      // Ambiguous outcome (network/timeout/5xx/conflict): keep the same
+      // idempotency key and reconcile once automatically; the server replays
+      // the original receipt if the first attempt reached it.
+      if (reconcileRef.current !== key) {
+        reconcileRef.current = key;
+        setBusy(true);
+        setReconciling(true);
+        setError(null);
+        reconcileTimerRef.current = setTimeout(() => {
+          reconcileTimerRef.current = null;
+          if (aliveRef.current) void submitOrder({ reconcile: true });
+        }, 1500);
+        return;
+      }
       setBusy(false);
+      setReconciling(false);
+      setError("We couldn't confirm your order. Please try again — it is safe and won't create a duplicate order.");
     }
   }
 
-  if (!ready) {
+  if ((cartQuery.isPending && !cart) || (addressesQuery.isPending && !addressesQuery.data)) {
     return (
       <div className="flex justify-center py-20">
         <Spinner className="text-brand-500" />
@@ -294,7 +367,18 @@ export function CheckoutView() {
     );
   }
 
-  if (!cart || cart.items.length === 0) {
+  if (!cart) {
+    return (
+      <Alert>
+        {cartQuery.error instanceof ApiError ? cartQuery.error.message : "Could not load your cart."}{" "}
+        <button type="button" className="font-semibold underline" onClick={() => void cartQuery.refetch()}>
+          Try again
+        </button>
+      </Alert>
+    );
+  }
+
+  if (cart.items.length === 0) {
     return (
       <Alert tone="info">
         Your cart is empty.{" "}
@@ -303,15 +387,44 @@ export function CheckoutView() {
     );
   }
 
-  const totals = preview
-    ? { subtotal: preview.totals.subtotal, shipping: preview.totals.shippingTotal, discount: preview.totals.voucherDiscount, total: preview.totals.grandTotal }
-    : { subtotal: cart.subtotal, shipping: cart.shippingTotal, discount: cart.voucherDiscount, total: cart.grandTotal };
+  if (!hasSelectedLines) {
+    return (
+      <Alert tone="info">
+        None of your cart items are selected.{" "}
+        <Link href="/cart" className="underline">Select items in your cart</Link> to check out.
+      </Alert>
+    );
+  }
+
+  const previewTotals = verified && previewQuery.data ? previewQuery.data.totals : null;
+  const totals = previewTotals
+    ? {
+        subtotal: previewTotals.subtotal,
+        shipping: previewTotals.shippingTotal,
+        discount: previewTotals.voucherDiscount,
+        total: previewTotals.grandTotal,
+      }
+    : {
+        subtotal: cart.subtotal,
+        shipping: cart.shippingTotal,
+        discount: cart.voucherDiscount,
+        total: cart.grandTotal,
+      };
   const shippingLabel = deliveryMethod === "express" ? "Express delivery" : "Standard delivery";
+  const placeDisabled = busy || !verified || !online || !hasSelectedLines;
 
   return (
     <div className="grid gap-8 lg:grid-cols-[1fr_20rem]">
       <div className="flex flex-col gap-5">
         {error && <Alert>{error}</Alert>}
+        {cartQuery.isError && (
+          <Alert tone="info">
+            Could not refresh your cart — showing the last known items.{" "}
+            <button type="button" className="font-semibold underline" onClick={() => void cartQuery.refetch()}>
+              Retry
+            </button>
+          </Alert>
+        )}
 
         <section className="rounded-[var(--radius-card)] border border-line bg-surface p-5">
           <div className="flex items-center justify-between">
@@ -322,21 +435,21 @@ export function CheckoutView() {
           </div>
           {locationNote && <p className="mt-2 text-xs text-ink-muted">{locationNote}</p>}
 
-          {addresses.length > 0 && !useForm && (
+          {addresses.length > 0 && !showAddressForm && (
             <div className="mt-3 flex flex-col gap-2">
               {addresses.map((address) => (
                 <label
                   key={address.id}
                   className={cn(
                     "flex cursor-pointer items-start gap-3 rounded-lg border p-3 text-sm",
-                    selectedAddressId === address.id ? "border-brand-400 bg-brand-50/40" : "border-line",
+                    activeSelectedAddressId === address.id ? "border-brand-400 bg-brand-50/40" : "border-line",
                   )}
                 >
                   <input
                     type="radio"
                     name="address"
                     className="mt-0.5"
-                    checked={selectedAddressId === address.id}
+                    checked={activeSelectedAddressId === address.id}
                     onChange={() => { setUseForm(false); setSelectedAddressId(address.id); }}
                   />
                   <span>
@@ -358,7 +471,7 @@ export function CheckoutView() {
             </div>
           )}
 
-          {useForm && (
+          {showAddressForm && (
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
               <Field label="Full name" htmlFor="recipientName">
                 <Input id="recipientName" value={form.recipientName} onChange={(e) => update("recipientName", e.target.value)} />
@@ -484,7 +597,14 @@ export function CheckoutView() {
 
       <aside className="lg:sticky lg:top-24 lg:self-start">
         <div className="rounded-[var(--radius-card)] border border-line bg-surface p-5">
-          <h2 className="font-bold text-ink">Order summary</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-bold text-ink">Order summary</h2>
+            {(previewQuery.isFetching || !inputsSettled) && !previewFailed && (
+              <span className="text-xs font-medium text-ink-faint" role="status">
+                Verifying totals…
+              </span>
+            )}
+          </div>
           <ul className="mt-3 flex flex-col gap-2">
             {cart.items.filter((line) => line.selected).map((line) => (
               <li key={line.id} className="flex items-center gap-3 text-sm">
@@ -507,8 +627,37 @@ export function CheckoutView() {
             </div>
           </dl>
 
-          <Button size="lg" fullWidth className="mt-5" disabled={busy} onClick={placeOrder}>
-            {busy ? "Placing order…" : "Place order"}
+          {previewFailed ? (
+            <div className="mt-3 rounded-lg border border-danger/30 bg-danger-soft p-3 text-xs font-medium text-danger">
+              <p>We couldn&apos;t verify your order totals, so ordering is paused. Your totals may have changed.</p>
+              <button
+                type="button"
+                className="mt-1 font-bold underline"
+                onClick={() => void previewQuery.refetch()}
+              >
+                Retry calculation
+              </button>
+            </div>
+          ) : !verified ? (
+            <p className="mt-3 text-xs font-medium text-ink-faint" role="status">
+              {reconciling
+                ? "Confirming your order…"
+                : "Verifying the latest prices, stock and delivery total before you can place the order."}
+            </p>
+          ) : (
+            <p className="mt-3 text-xs font-medium text-success" role="status">
+              Totals verified with the server.
+            </p>
+          )}
+
+          {!online && (
+            <p className="mt-2 text-xs font-semibold text-danger" role="status">
+              You&apos;re offline. Reconnect to place your order.
+            </p>
+          )}
+
+          <Button size="lg" fullWidth className="mt-5" disabled={placeDisabled} onClick={() => void submitOrder()}>
+            {busy ? (reconciling ? "Confirming order…" : "Placing order…") : "Place order"}
           </Button>
           <Link href="/cart" className="mt-3 block text-center text-sm font-medium text-brand-600 hover:underline">
             Back to cart

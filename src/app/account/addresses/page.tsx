@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Alert, Badge, Button, EmptyState, Field, Input, Spinner, Textarea } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { ApiError } from "@/lib/api/client";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useAddressMutations, useAddressesQuery } from "@/lib/queries/account";
 import type { AddressDto, AddressInput } from "@/lib/types";
 
 const empty: AddressInput = {
@@ -19,24 +20,16 @@ const empty: AddressInput = {
 };
 
 export default function AddressesPage() {
-  const api = getBrowserApi();
-  const [addresses, setAddresses] = useState<AddressDto[] | null>(null);
+  const userId = useAuthUserId();
+  const addressesQuery = useAddressesQuery(userId);
+  const mutations = useAddressMutations(userId);
   const [form, setForm] = useState<AddressInput>(empty);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .addresses()
-      .then((result) => active && setAddresses(result.addresses))
-      .catch(() => active && setError("Could not load your addresses."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
+  const addresses = addressesQuery.data?.addresses ?? null;
+  const busy = mutations.create.isPending || mutations.update.isPending || mutations.remove.isPending || mutations.setDefault.isPending;
 
   function startAdd() {
     setForm(empty);
@@ -72,49 +65,49 @@ export default function AddressesPage() {
       setError("Please complete all required fields.");
       return;
     }
-    setBusy(true);
     try {
-      if (editingId) await api.updateAddress(editingId, form);
-      else await api.createAddress(form);
-      const result = await api.addresses();
-      setAddresses(result.addresses);
+      if (editingId) await mutations.update.mutateAsync({ id: editingId, patch: form });
+      else await mutations.create.mutateAsync(form);
       setShowForm(false);
       setEditingId(null);
       setForm(empty);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not save the address.");
-    } finally {
-      setBusy(false);
     }
   }
 
   async function remove(id: string) {
-    setBusy(true);
     setError(null);
     try {
-      await api.deleteAddress(id);
-      setAddresses((prev) => (prev ? prev.filter((address) => address.id !== id) : prev));
+      await mutations.remove.mutateAsync(id);
     } catch {
       setError("Could not delete the address.");
-    } finally {
-      setBusy(false);
     }
   }
 
   async function makeDefault(id: string) {
-    setBusy(true);
     setError(null);
     try {
-      await api.setDefaultAddress(id);
-      setAddresses((prev) => (prev ? prev.map((address) => ({ ...address, isDefault: address.id === id })) : prev));
+      await mutations.setDefault.mutateAsync(id);
     } catch {
       setError("Could not update the default address.");
-    } finally {
-      setBusy(false);
     }
   }
 
-  if (!addresses && !error) {
+  if (addressesQuery.isError && !addresses) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load your addresses."
+        action={
+          <Button variant="outline" size="sm" onClick={() => void addressesQuery.refetch()}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
+  if (!addresses) {
     return (
       <div className="flex justify-center py-20">
         <Spinner className="text-brand-500" />
@@ -130,6 +123,9 @@ export default function AddressesPage() {
       </div>
 
       {error && <Alert>{error}</Alert>}
+      {addressesQuery.isFetching && !addressesQuery.isPending && (
+        <p className="text-xs text-ink-faint" role="status">Refreshing…</p>
+      )}
 
       {showForm && (
         <form onSubmit={save} className="grid gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-4 sm:grid-cols-2">
@@ -153,12 +149,12 @@ export default function AddressesPage() {
         </form>
       )}
 
-      {addresses && addresses.length === 0 && !showForm && (
+      {addresses.length === 0 && !showForm && (
         <EmptyState title="No addresses yet" description="Add a delivery address to check out faster." action={<Button onClick={startAdd}>Add address</Button>} />
       )}
 
       <ul className="flex flex-col gap-3">
-        {addresses?.map((address) => (
+        {addresses.map((address) => (
           <li key={address.id} className="rounded-[var(--radius-card)] border border-line bg-surface p-4">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-ink">{address.recipientName}</span>

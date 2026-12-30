@@ -10,6 +10,10 @@ messaging.onBackgroundMessage((payload) => {
   const body = payload.notification?.body || "You have a new notification.";
   const path = data.returnId ? `/account/orders/${encodeURIComponent(data.orderId || "")}?return=${encodeURIComponent(data.returnId)}`
     : data.orderId ? `/account/orders/${encodeURIComponent(data.orderId)}` : "/account/notifications";
+  // Let open tabs refresh the affected order/notification caches immediately.
+  self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+    windows.forEach((client) => client.postMessage({ type: "bazar:push", title, body, data }));
+  }).catch(() => undefined);
   self.registration.showNotification(title, { body, data: { path } });
 });
 

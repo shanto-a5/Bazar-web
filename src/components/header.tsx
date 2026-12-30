@@ -8,8 +8,9 @@ import { useArea } from "@/components/area-provider";
 import { useLanguage } from "@/components/language-provider";
 import { useQuickCommerce } from "@/components/quick-commerce";
 import { useSession } from "@/components/session-provider";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { trackEvent } from "@/lib/analytics";
+import { useUnreadCountQuery } from "@/lib/queries/notifications";
+import { useOnlineStatus } from "@/lib/queries/use-online";
 
 export function Header() {
   const router = useRouter();
@@ -18,7 +19,6 @@ export function Header() {
   const { cartCount, cartBouncing, openMiniCart } = useQuickCommerce();
   const { status, user, logout } = useSession();
   const [query, setQuery] = useState("");
-  const [unread, setUnread] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -26,29 +26,9 @@ export function Header() {
   const mobileMenuPanelRef = useRef<HTMLDivElement>(null);
 
   const authenticated = status === "authenticated";
-  const shownUnread = authenticated ? unread : 0;
-
-  useEffect(() => {
-    if (!authenticated) return;
-    let active = true;
-    const api = getBrowserApi();
-    api
-      .unreadNotificationCount()
-      .then((r) => active && setUnread(r.unreadCount))
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [authenticated]);
-
-  useEffect(() => {
-    const sync = (event: Event) => {
-      const detail = (event as CustomEvent<{ unreadCount: number }>).detail;
-      if (typeof detail?.unreadCount === "number") setUnread(detail.unreadCount);
-    };
-    window.addEventListener("bazar:notification-sync", sync);
-    return () => window.removeEventListener("bazar:notification-sync", sync);
-  }, []);
+  const online = useOnlineStatus();
+  const unreadQuery = useUnreadCountQuery(authenticated && user ? user.id : null);
+  const shownUnread = authenticated ? unreadQuery.data?.unreadCount ?? 0 : 0;
 
   useEffect(() => {
     function onPointerDown(event: PointerEvent) {
@@ -414,6 +394,17 @@ export function Header() {
           </nav>
         </div>
       </header>
+
+      {(!online || status === "reconnecting") && (
+        <div
+          role="status"
+          className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-center text-xs font-semibold text-amber-900"
+        >
+          {!online
+            ? "You're offline — showing saved catalogue data. Ordering is disabled until you reconnect."
+            : "Reconnecting to your account…"}
+        </div>
+      )}
 
       {mobileMenuOpen && (
         <div

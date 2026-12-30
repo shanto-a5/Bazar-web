@@ -1,36 +1,27 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { SafeImage } from "@/components/safe-image";
 import { Button, EmptyState, Spinner } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { effectivePrice, formatMoney } from "@/lib/format";
-import type { WishlistItemDto } from "@/lib/types";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useWishlistMutations, useWishlistQuery } from "@/lib/queries/account";
 
 export default function WishlistPage() {
-  const api = getBrowserApi();
-  const [items, setItems] = useState<WishlistItemDto[] | null>(null);
+  const userId = useAuthUserId();
+  const wishlistQuery = useWishlistQuery(userId);
+  const mutations = useWishlistMutations(userId);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .wishlist()
-      .then((result) => active && setItems(result.items))
-      .catch(() => active && setError("Could not load your wishlist."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
+  const items = wishlistQuery.data?.items ?? null;
 
   async function remove(productId: string) {
     setBusyId(productId);
     setError(null);
     try {
-      const result = await api.removeWishlistItem(productId);
-      setItems(result.items);
+      await mutations.remove.mutateAsync(productId);
     } catch {
       setError("Could not remove the item. Please try again.");
     } finally {
@@ -38,7 +29,19 @@ export default function WishlistPage() {
     }
   }
 
-  if (error && !items) return <EmptyState title="Something went wrong" description={error} />;
+  if (wishlistQuery.isError && !items) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load your wishlist."
+        action={
+          <Button variant="outline" size="sm" onClick={() => void wishlistQuery.refetch()}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
   if (!items) {
     return (
       <div className="flex justify-center py-20">
@@ -51,6 +54,9 @@ export default function WishlistPage() {
     <div className="flex flex-col gap-5">
       <h1 className="text-2xl font-bold text-ink">Wishlist</h1>
       {error && <p className="text-sm text-danger">{error}</p>}
+      {wishlistQuery.isFetching && items.length > 0 && (
+        <p className="text-xs text-ink-faint" role="status">Refreshing…</p>
+      )}
       {items.length === 0 ? (
         <EmptyState
           title="Your wishlist is empty"

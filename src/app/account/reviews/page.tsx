@@ -1,35 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { Button, EmptyState, Spinner, Stars } from "@/components/ui";
-import { getBrowserApi } from "@/lib/api/bazar-api";
 import { formatRelative } from "@/lib/format";
-import type { ReviewDto } from "@/lib/types";
+import { useAuthUserId } from "@/lib/queries/use-auth";
+import { useMyReviewsQuery, useReviewMutations } from "@/lib/queries/account";
 
 export default function MyReviewsPage() {
-  const api = getBrowserApi();
-  const [reviews, setReviews] = useState<ReviewDto[] | null>(null);
+  const userId = useAuthUserId();
+  const reviewsQuery = useMyReviewsQuery(userId);
+  const mutations = useReviewMutations(userId);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .myReviews()
-      .then((result) => active && setReviews(result.reviews))
-      .catch(() => active && setError("Could not load your reviews."));
-    return () => {
-      active = false;
-    };
-  }, [api]);
+  const reviews = reviewsQuery.data?.reviews ?? null;
 
-  async function remove(id: string) {
-    setBusyId(id);
+  async function remove(review: { id: string; productId: string }) {
+    setBusyId(review.id);
     setError(null);
     try {
-      await api.deleteReview(id);
-      setReviews((prev) => (prev ? prev.filter((review) => review.id !== id) : prev));
+      await mutations.remove.mutateAsync(review);
     } catch {
       setError("Could not delete the review.");
     } finally {
@@ -37,7 +28,19 @@ export default function MyReviewsPage() {
     }
   }
 
-  if (error && !reviews) return <EmptyState title="Something went wrong" description={error} />;
+  if (reviewsQuery.isError && !reviews) {
+    return (
+      <EmptyState
+        title="Something went wrong"
+        description="Could not load your reviews."
+        action={
+          <Button variant="outline" size="sm" onClick={() => void reviewsQuery.refetch()}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
   if (!reviews) {
     return (
       <div className="flex justify-center py-20">
@@ -74,7 +77,12 @@ export default function MyReviewsPage() {
                 </div>
               )}
               <div className="mt-3">
-                <Button size="sm" variant="ghost" disabled={busyId === review.id} onClick={() => remove(review.id)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busyId === review.id}
+                  onClick={() => remove({ id: review.id, productId: review.productId })}
+                >
                   Delete review
                 </Button>
               </div>

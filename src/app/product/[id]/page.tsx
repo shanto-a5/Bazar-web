@@ -1,24 +1,26 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ProductGallery } from "@/components/product-gallery";
 import { ProductPurchase } from "@/components/product-purchase";
-import { ProductGrid } from "@/components/product-card";
+import { RelatedProducts } from "@/components/related-products";
 import { ReviewList } from "@/components/review-list";
 import { Badge, Stars } from "@/components/ui";
 import { BazarApi } from "@/lib/api/bazar-api";
 import { createServerClient } from "@/lib/api/client";
+import { getServerAreaSlug } from "@/lib/area-server";
 import { discountPercent, effectivePrice, formatMoney } from "@/lib/format";
 import { absoluteUrl, breadcrumbJsonLd, productJsonLd } from "@/lib/seo";
-import type { ProductReviews } from "@/lib/types";
+import type { ProductPage, ProductReviews } from "@/lib/types";
 
 type Params = Promise<{ id: string }>;
 
-async function loadProduct(id: string) {
+const loadProduct = cache(async (id: string) => {
   const api = new BazarApi(createServerClient());
   const detail = await api.product(id).catch(() => null);
   return detail;
-}
+});
 
 export async function generateMetadata({ params }: { params: Params }): Promise<Metadata> {
   const { id } = await params;
@@ -52,11 +54,17 @@ export default async function ProductPage({ params }: { params: Params }) {
   if (!detail || !detail.visible) notFound();
 
   const { product, store, availableStock } = detail;
+  const initialAreaSlug = (await getServerAreaSlug()) ?? null;
 
   const [reviewsResult, categoriesResult, relatedResult] = await Promise.allSettled([
     api.productReviews(product.id, { limit: 8 }),
     api.categories(),
-    api.products({ page: 1, pageSize: 12, categoryId: product.categoryId }),
+    api.products({
+      page: 1,
+      pageSize: 12,
+      categoryId: product.categoryId,
+      area: initialAreaSlug ?? undefined,
+    }),
   ]);
 
   const reviews: ProductReviews =
@@ -65,10 +73,7 @@ export default async function ProductPage({ params }: { params: Params }) {
       : { reviews: [], total: 0, ratingAvg: 0, ratingCount: 0 };
   const categories = categoriesResult.status === "fulfilled" ? categoriesResult.value.categories : [];
   const category = categories.find((c) => c.id === product.categoryId);
-  const related =
-    relatedResult.status === "fulfilled"
-      ? relatedResult.value.items.filter((item) => item.id !== product.id).slice(0, 8)
-      : [];
+  const relatedPage: ProductPage | null = relatedResult.status === "fulfilled" ? relatedResult.value : null;
 
   const price = effectivePrice(product);
   const discount = discountPercent(product.regularPrice, product.salePrice);
@@ -188,12 +193,12 @@ export default async function ProductPage({ params }: { params: Params }) {
         </section>
       </div>
 
-      {related.length > 0 && (
-        <section className="mt-12">
-          <h2 className="mb-4 text-lg font-bold text-ink">You may also like</h2>
-          <ProductGrid products={related} />
-        </section>
-      )}
+      <RelatedProducts
+        productId={product.id}
+        categoryId={product.categoryId}
+        initialPage={relatedPage}
+        initialAreaSlug={initialAreaSlug}
+      />
     </div>
   );
 }
